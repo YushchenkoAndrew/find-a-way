@@ -1,7 +1,10 @@
 package tui
 
 import (
+	"bytes"
 	"io"
+	"strconv"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -23,11 +26,26 @@ const (
 	keyTab
 	keyBackTab
 	keyCtrlC
+	keyMouse
+)
+
+// Mouse buttons as carried in keyEvent.btn.
+const (
+	btnLeft      = 0
+	btnMiddle    = 1
+	btnRight     = 2
+	btnWheelUp   = 64
+	btnWheelDown = 65
 )
 
 type keyEvent struct {
 	key key
 	r   rune
+
+	// keyMouse only: 0-based cell position, button, and press (vs release).
+	mx, my int
+	btn    int
+	press  bool
 }
 
 // parseKeys decodes one read() worth of terminal input. A lone ESC byte (as
@@ -92,8 +110,29 @@ func parseKeys(b []byte) []keyEvent {
 	return out
 }
 
+// mouseKey decodes an SGR mouse report: ESC [ < button ; col ; row (M|m).
+func mouseKey(params string, press bool) []keyEvent {
+	f := strings.Split(strings.TrimPrefix(params, "<"), ";")
+	if len(f) != 3 {
+		return nil
+	}
+	b, e1 := strconv.Atoi(f[0])
+	x, e2 := strconv.Atoi(f[1])
+	y, e3 := strconv.Atoi(f[2])
+	if e1 != nil || e2 != nil || e3 != nil || b&32 != 0 { // 32 = motion
+		return nil
+	}
+	b &^= 4 | 8 | 16 // shift, meta, ctrl
+	return []keyEvent{{key: keyMouse, mx: x - 1, my: y - 1, btn: b, press: press}}
+}
+
 func csiKey(params string, final byte) []keyEvent {
 	switch final {
+	case 'M', 'm':
+		if strings.HasPrefix(params, "<") {
+			return mouseKey(params, final == 'M')
+		}
+		return nil
 	case 'A':
 		return []keyEvent{{key: keyUp}}
 	case 'B':
@@ -132,12 +171,32 @@ type event struct {
 	tick   bool
 }
 
+// splitIncomplete cuts a trailing, not yet finished CSI sequence (ESC [ and
+// parameter bytes, no final byte) off b, so it can be completed by the next
+// read instead of being mistaken for typed characters.
+func splitIncomplete(b []byte) (done, rest []byte) {
+	i := bytes.LastIndexByte(b, 0x1b)
+	if i < 0 || i+1 >= len(b) || b[i+1] != '[' {
+		return b, nil
+	}
+	for _, c := range b[i+2:] {
+		if c >= 0x40 && c <= 0x7e {
+			return b, nil // the sequence is complete
+		}
+	}
+	return b[:i], b[i:]
+}
+
 // readKeys feeds decoded key events from r into ch until r fails.
 func readKeys(r io.Reader, ch chan<- event) {
-	buf := make([]byte, 64)
+	buf := make([]byte, 4096)
+	var pending []byte
 	for {
 		n, err := r.Read(buf)
-		for _, k := range parseKeys(buf[:n]) {
+		data := append(pending, buf[:n]...)
+		data, pending = splitIncomplete(data)
+		pending = append([]byte(nil), pending...)
+		for _, k := range parseKeys(data) {
 			ch <- event{key: k}
 		}
 		if err != nil {

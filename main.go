@@ -26,6 +26,7 @@ func main() {
 		"path to wgnord (env FAW_WGNORD)")
 	noSudo := flag.Bool("no-sudo", false, "run commands directly instead of through sudo")
 	cfgPath := flag.String("config", config.DefaultPath(), "TOML config file (presets, VPN locations)")
+	noMouse := flag.Bool("no-mouse", false, "don't capture the mouse (keeps terminal text selection)")
 	initCfg := flag.Bool("init-config", false, "write the default config to -config (never overwrites) and exit")
 	flag.Parse()
 
@@ -49,7 +50,7 @@ func main() {
 	cfg, warnings := config.Load(*cfgPath)
 	countries := vpn.LoadCountries(cfg.Countries, vpn.CountriesPaths...)
 
-	v := vpn.New(vpn.Config{DNS: cfg.DNS, Locations: cfg.Locations, Countries: countries}, p)
+	v := vpn.New(vpn.Config{DNS: cfg.DNS, DNSFallback: cfg.DNSFallback, DNSCheck: cfg.DNSCheck, Locations: cfg.Locations, Countries: countries}, p)
 	v.Tool = *wgnord
 
 	err := tui.Run(tui.Deps{
@@ -63,6 +64,7 @@ func main() {
 		Warnings:   warnings,
 		Sys:        tui.RealSys(),
 		Version:    version,
+		NoMouse:    *noMouse,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "faw:", err)

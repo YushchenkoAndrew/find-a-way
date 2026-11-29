@@ -38,7 +38,7 @@ func TestCommands(t *testing.T) {
 	if err := c.Connect("de"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.SetDNS(); err != nil {
+	if err := c.SetDNS("192.168.0.106"); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Disconnect(); err != nil {
@@ -61,9 +61,11 @@ func TestCommands(t *testing.T) {
 	if err := c.Connect("--help"); err == nil || len(calls) != 0 {
 		t.Error("option-looking country must be rejected before running anything")
 	}
-	c.DNS = ""
-	if err := c.SetDNS(); err != nil || len(calls) != 0 {
-		t.Error("SetDNS with empty DNS must do nothing")
+	if err := c.SetDNS(""); err != nil || len(calls) != 0 {
+		t.Error("SetDNS with an empty server must do nothing")
+	}
+	if err := c.SetDNS("1.1.1.1\nnameserver 6.6.6.6"); err == nil || len(calls) != 0 {
+		t.Error("a non-IP server must never reach resolvconf")
 	}
 }
 

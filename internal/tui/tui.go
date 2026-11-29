@@ -28,8 +28,14 @@ func Run(d Deps) error {
 
 	out := bufio.NewWriter(os.Stdout)
 	fmt.Fprint(out, "\x1b[?1049h\x1b[?25l") // alternate screen, hide cursor
+	if !d.NoMouse {
+		fmt.Fprint(out, "\x1b[?1000h\x1b[?1006h") // mouse: clicks + wheel, SGR encoding
+	}
 	_ = out.Flush()
 	defer func() {
+		if !d.NoMouse {
+			fmt.Fprint(out, "\x1b[?1006l\x1b[?1000l")
+		}
 		fmt.Fprint(out, "\x1b[?25h\x1b[?1049l")
 		_ = out.Flush()
 		restore()
@@ -65,6 +71,29 @@ func Run(d Deps) error {
 			}
 		}
 	}()
+
+	// While a slow step runs (DNS probes, password check) the main loop is
+	// inside App.wait; this keeps traffic sampling and resizes going and
+	// throws away keys typed in the meantime.
+	a.pump = func() {
+		for {
+			select {
+			case ev := <-events:
+				switch {
+				case ev.quit:
+					a.quit = true
+				case ev.resize:
+					a.w, a.h = termSize(fd)
+					_, _ = io.WriteString(a.out, "\x1b[2J")
+					a.last = ""
+				case ev.tick:
+					a.tick()
+				}
+			default:
+				return
+			}
+		}
+	}
 
 	// Read the firewall state (asking for the sudo password if needed).
 	a.queue = []job{{kind: jobShow}}

@@ -21,10 +21,15 @@
         };
       });
 
-      # pkgs.faw, for `nixpkgs.overlays = [ inputs.faw.overlays.default ];`
+      # pkgs.faw, for `nixpkgs.overlays = [ inputs.find-a-way.overlays.default ];`
       overlays.default = final: _prev: {
         faw = final.callPackage ./nix/package.nix { };
       };
+
+      # programs.faw.{enable,package,settings}: settings is an attribute set that
+      # is converted to ~/.config/faw/config.toml
+      homeManagerModules.default = import ./nix/hm-module.nix self;
+      homeManagerModules.faw = self.homeManagerModules.default;
 
       devShells = forAllSystems (pkgs: {
         default = import ./nix/env/shell.nix { inherit pkgs; };

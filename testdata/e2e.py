@@ -1,7 +1,7 @@
 """pty end-to-end test: drives the real binary against the fakes in testdata/.
 Needs root (it drops to uid 65534 so sudo handling is exercised) and setpriv.
 Usage: make e2e"""
-import os, pty, re, select, struct, fcntl, termios, time, sys, shutil, json
+import os, pty, re, select, socket, struct, fcntl, termios, threading, time, sys, shutil, json
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.environ.get("FAW_BIN", "/tmp/faw")
@@ -21,6 +21,29 @@ for n, t in (("wgnord", "fake-wgnord"), ("resolvconf", "fake-resolvconf"), ("sud
     link = "/tmp/e2ebin/" + n
     if os.path.lexists(link): os.remove(link)
     os.symlink(ROOT + "/testdata/" + t, link)
+# Config: the primary DNS (.78) is dead at first, the fallback (.77) answers.
+open("/tmp/nocfg/faw/config.toml", "w").write('''[vpn]
+dns = "127.0.0.78"
+dns_fallback = ["127.0.0.77"]
+''')
+
+def fake_dns(ip):
+    """Answers every A query with 1.2.3.4 on ip:53 (the e2e runs as root)."""
+    sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sk.bind((ip, 53))
+    def run():
+        while True:
+            try: q, frm = sk.recvfrom(512)
+            except OSError: return
+            end = 12
+            while end < len(q) and q[end] != 0: end += q[end] + 1
+            end += 5
+            sk.sendto(q[:2] + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + q[12:end] +
+                      b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04", frm)
+    threading.Thread(target=run, daemon=True).start()
+    return sk
+dns_fallback_srv = fake_dns("127.0.0.77")
+
 env = {
     "FAW_SYS_NET_DIR": "/tmp/e2e-net", "FAKE_WG_LOG": "/tmp/e2e-wg.log", "FAKE_RESOLV": "/tmp/e2e-resolv",
     "XDG_STATE_HOME": "/tmp/e2estate", "PATH": "/tmp/e2ebin:/usr/bin:/bin",
@@ -120,7 +143,8 @@ send("3", 0.4)
 send("j"); send("\r", 1.6)   # Netherlands
 show("after VPN connect")
 check(os.path.isdir("/tmp/e2e-net/wgnord"), "fake tunnel exists")
-check("nameserver 192.168.0.106" in open("/tmp/e2e-resolv").read(), "resolvconf got the nameserver on stdin")
+check("nameserver 127.0.0.77" in open("/tmp/e2e-resolv").read(), "dead primary DNS -> resolvconf got the fallback on stdin")
+check("fallback — 127.0.0.78 did not answer" in screen() or "did not answer" in screen(), "log explains the fallback")
 check("-a wgnord -m 0 -x" in open("/tmp/e2e-wg.log").read(), "resolvconf called with the original flags")
 check("sudo wgnord c Netherlands" in screen(), "log shows `sudo wgnord c Netherlands`")
 hist = json.load(open("/tmp/e2estate/faw/vpn-history.json"))
@@ -133,6 +157,13 @@ send("n", 0.4); send("swe\t", 0.4)
 check("Sweden" in screen(), "tab completes country")
 send("\r", 1.6)
 check(os.path.isdir("/tmp/e2e-net/wgnord") and "wgnord c Sweden" in open("/tmp/e2e-wg.log").read(), "custom country connects")
+check("127.0.0.77 (fallback)" in screen(), "VPN detail shows the fallback in use")
+
+# the primary comes back; `t` re-checks and switches back
+dns_primary_srv = fake_dns("127.0.0.78")
+send("t", 1.5)
+check("nameserver 127.0.0.78" in open("/tmp/e2e-resolv").read().splitlines()[-1] + "", "t switches back to the primary DNS once it answers")
+check("127.0.0.78 (primary)" in screen(), "detail shows the primary in use again")
 send("d", 1.0)
 
 # h / l move between panels
@@ -153,6 +184,28 @@ show("80x24")
 check("[2] Firewall" in screen() and "Quit: q" in screen(), "narrow layout renders")
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0)); term.resize(ROWS, COLS); pump(0.9)
 
+# ---- mouse
+def click_at(x, y, n=1):
+    seq = "\x1b[<0;%d;%dM\x1b[<0;%d;%dm" % (x, y, x, y)
+    os.write(fd, (seq * n).encode()); pump(0.8)
+def find_row(text):
+    for i, l in enumerate(screen().split("\n")):
+        if text in l: return i
+    return -1
+send("5", 0.3)
+y0 = find_row("[2] Firewall")
+check(y0 >= 0, "firewall panel found on screen")
+click_at(6, y0 + 1 + 3 + 1)          # 4th row = Ollama (1-based row)
+check("Preset: Ollama" in screen(), "a click focuses the Firewall panel and highlights the row")
+check("--dport 11434" not in open(STATE).read(), "a single click opens nothing")
+y0 = find_row("[2] Firewall")
+click_at(6, y0 + 1 + 3 + 1, n=2)     # the panel moved under the cursor; same screen position
+check("--dport 11434" in open(STATE).read(), "a double-click opens the preset")
+y1 = find_row("[3] VPN")
+os.write(fd, ("\x1b[<65;6;%dM" % (y1 + 2)).encode()); pump(0.6)
+check("Location:" in screen(), "the wheel over the VPN panel focuses it and moves the cursor")
+check(b"\x1b[?1006h" in raw, "mouse reporting was switched on")
+
 send("2", 0.3); send("x", 0.4)
 check("Reset firewall" in screen(), "reset asks for confirmation")
 send("y", 1.2)
@@ -162,5 +215,6 @@ send("q", 0.8); pump(0.5)
 _, status = os.waitpid(pid, 0)
 check(os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, "exits 0 on q")
 check(b"\x1b[?1049l" in raw and b"\x1b[?25h" in raw, "alt screen left and cursor restored")
+check(b"\x1b[?1006l" in raw and b"\x1b[?1000l" in raw, "mouse reporting switched off again")
 print("\nRESULT:", "FAILED" if check.failed else "ALL PASSED")
 sys.exit(1 if check.failed else 0)

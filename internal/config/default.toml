@@ -5,13 +5,21 @@
 #   * [[preset]]      same name replaces a default preset, new names are added
 #   * vpn.locations   replaces the default list
 #   * vpn.countries   replaces the tab-completion list
-#   * vpn.dns         replaces the DNS server
+#   * vpn.dns, vpn.dns_fallback, vpn.dns_check   replace the DNS settings
 # Create an editable copy with:  faw -init-config
 
 [vpn]
 # DNS server registered with resolvconf after connecting (the `resolvconf -a
 # wgnord -m 0 -x` step of your old wgc). Use "" to leave DNS alone.
 dns = "192.168.0.106"
+
+# After connecting, faw asks `dns` for dns_check's address. If it doesn't
+# answer (a LAN resolver often isn't reachable through the tunnel), the
+# fallbacks are tried in order and the first one that answers is registered
+# instead. If none answers, `dns` is used anyway. `t` in the VPN panel
+# re-runs the check later. dns_check = "" skips the check.
+dns_fallback = ["9.9.9.9"]
+dns_check = "google.com"
 
 # Locations shown in the VPN panel. They are passed to `wgnord c`, which
 # matches country names case-insensitively. Locations you have connected to

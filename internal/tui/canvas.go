@@ -74,6 +74,8 @@ func sanitize(s string) string {
 
 type rect struct{ x, y, w, h int }
 
+func (r rect) contains(x, y int) bool { return x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h }
+
 func (r rect) inner() rect { return rect{r.x + 1, r.y + 1, max(r.w-2, 0), max(r.h-2, 0)} }
 
 type cell struct {

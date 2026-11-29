@@ -49,6 +49,7 @@ const (
 	jobVPNConnect
 	jobVPNDNS
 	jobVPNDown
+	jobDNSCheck
 )
 
 type job struct {
@@ -106,6 +107,7 @@ type Deps struct {
 	Sys        *Sys
 	Now        func() time.Time
 	Version    string
+	NoMouse    bool // leave the mouse to the terminal
 }
 
 // App is the whole UI state. All methods run on the single event-loop
@@ -134,6 +136,9 @@ type App struct {
 
 	vpnUp      bool
 	vpnCountry string // location connected to during this session
+	dnsUsed    string // DNS server registered by us for the tunnel
+	dnsResults []vpn.DNSResult
+	dnsChecked time.Time
 	authed     bool
 
 	mon       *netinfo.Monitor
@@ -144,8 +149,12 @@ type App struct {
 	listenErr string
 	tickN     int
 
+	lastClick clickAt
+
 	queue []job
 	busy  string
+	spinN int    // spinner frame, advanced while a slow step runs
+	pump  func() // set by Run: keeps ticks/resizes flowing during wait
 	logs  []logEntry
 
 	pop *popup
@@ -266,7 +275,7 @@ func (a *App) cmdFor(j job) string {
 		return priv.Display(s, "", a.vpn.Tool, []string{"c", j.label})
 	case jobVPNDown:
 		return priv.Display(s, "", a.vpn.Tool, []string{"d"})
-	case jobVPNDNS:
+	case jobVPNDNS, jobDNSCheck:
 		if a.vpn.DNS == "" {
 			return ""
 		}
@@ -286,7 +295,12 @@ func (a *App) describe(j job) string {
 	case jobVPNConnect:
 		return "Connecting to " + j.label + "…"
 	case jobVPNDNS:
+		if a.vpn.CheckEnabled() {
+			return "Checking DNS…"
+		}
 		return "Setting VPN DNS…"
+	case jobDNSCheck:
+		return "Checking DNS…"
 	case jobVPNDown:
 		return "Disconnecting VPN…"
 	}
@@ -310,6 +324,42 @@ func (a *App) runJobs() {
 		a.queue = a.queue[1:]
 	}
 	a.draw()
+}
+
+// spinFrames is a braille spinner, one frame per redraw while waiting.
+var spinFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+
+func (a *App) spinner() string { return spinFrames[a.spinN%len(spinFrames)] }
+
+// wait runs fn, which may block for seconds (DNS probes, a password check),
+// on another goroutine and keeps the screen alive meanwhile: the spinner
+// turns, traffic graphs keep sampling, resizes are honoured. Keys typed
+// while waiting are dropped. fn must not touch App state.
+func (a *App) wait(fn func()) {
+	done := make(chan struct{})
+	var crash any
+	go func() {
+		defer close(done)
+		defer func() { crash = recover() }()
+		fn()
+	}()
+	t := time.NewTicker(80 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-done:
+			if crash != nil {
+				panic(crash) // re-raise on the UI goroutine so the terminal gets restored
+			}
+			return
+		case <-t.C:
+			a.spinN++
+			if a.pump != nil {
+				a.pump()
+			}
+			a.draw()
+		}
+	}
 }
 
 func (a *App) execJob(j job) error {
@@ -396,16 +446,45 @@ func (a *App) execJob(j job) error {
 		a.log(lvlOK, "VPN connected — "+j.label)
 
 	case jobVPNDNS:
-		err := a.vpn.SetDNS()
-		if errors.Is(err, priv.ErrAuth) {
-			return err
-		}
-		if err != nil {
-			a.log(lvlErr, "VPN is up but DNS setup failed: "+err.Error())
+		if a.vpn.DNS == "" {
 			return nil
 		}
-		if a.vpn.DNS != "" {
-			a.log(lvlOK, "VPN DNS → "+a.vpn.DNS)
+		var server string
+		var results []vpn.DNSResult
+		a.wait(func() { server, results = a.vpn.PickDNS() })
+		a.recordDNS(results)
+		return a.useDNS(server, results)
+
+	case jobDNSCheck:
+		var results []vpn.DNSResult
+		a.wait(func() { results = a.vpn.CheckAll() })
+		if len(results) == 0 {
+			a.log(lvlInfo, "vpn.dns is empty — DNS is left alone")
+			return nil
+		}
+		a.recordDNS(results)
+		if !a.vpnUp {
+			a.log(lvlInfo, "VPN is down — nothing changed")
+			return nil
+		}
+		best := ""
+		for _, r := range results {
+			if r.OK {
+				best = r.Server
+				break
+			}
+		}
+		cur := a.dnsUsed
+		if cur == "" {
+			cur = a.vpn.DNS
+		}
+		switch {
+		case best == "":
+			a.log(lvlErr, "no configured DNS server answers")
+		case best == cur:
+			a.log(lvlOK, "DNS "+cur+" is working")
+		default:
+			return a.useDNS(best, results)
 		}
 
 	case jobVPNDown:
@@ -420,6 +499,7 @@ func (a *App) execJob(j job) error {
 		}
 		a.authed = true
 		a.vpnCountry = ""
+		a.dnsUsed = ""
 		a.log(lvlOK, "VPN disconnected")
 	}
 	return nil
@@ -462,4 +542,46 @@ func portList(ps []firewall.Port) string {
 		out = append(out, p.String())
 	}
 	return strings.Join(out, ", ")
+}
+
+// recordDNS remembers and logs the outcome of DNS probes.
+func (a *App) recordDNS(results []vpn.DNSResult) {
+	if len(results) == 0 {
+		return
+	}
+	a.dnsResults, a.dnsChecked = results, a.now()
+	for _, r := range results {
+		if r.OK {
+			a.log(lvlInfo, fmt.Sprintf("DNS %s answers (%d ms)", r.Server, r.RTT.Milliseconds()))
+		} else {
+			a.log(lvlInfo, fmt.Sprintf("DNS %s did not answer (%s)", r.Server, r.Err))
+		}
+	}
+}
+
+// useDNS registers server for the tunnel and says why it was chosen.
+func (a *App) useDNS(server string, results []vpn.DNSResult) error {
+	err := a.vpn.SetDNS(server)
+	if errors.Is(err, priv.ErrAuth) {
+		return err
+	}
+	if err != nil {
+		a.log(lvlErr, "VPN is up but DNS setup failed: "+err.Error())
+		return nil
+	}
+	a.authed = true
+	a.dnsUsed = server
+	anyOK := false
+	for _, r := range results {
+		anyOK = anyOK || r.OK
+	}
+	switch {
+	case len(results) > 0 && !anyOK:
+		a.log(lvlErr, "no DNS server answered — using "+server+" anyway")
+	case server != a.vpn.DNS:
+		a.log(lvlOK, "VPN DNS → "+server+" (fallback — "+a.vpn.DNS+" did not answer)")
+	default:
+		a.log(lvlOK, "VPN DNS → "+server)
+	}
+	return nil
 }

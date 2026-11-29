@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,7 +27,9 @@ type world struct {
 	password string
 	vpnUp    bool
 	vpnArg   string
-	calls    []string // every command, as run (sudo included)
+	calls    []string        // every command, as run (sudo included)
+	stdins   []string        // stdin of each command in calls
+	dnsDown  map[string]bool // DNS servers that don't answer
 	failVPN  bool
 	badPorts map[string]bool
 }
@@ -41,6 +44,7 @@ func (w *world) run(_ context.Context, stdin, name string, args ...string) (stri
 		return "", nil
 	}
 	w.calls = append(w.calls, cmdline)
+	w.stdins = append(w.stdins, stdin)
 	if name == "sudo" {
 		if !w.authed {
 			return "sudo: a password is required", errors.New("exit 1")
@@ -96,7 +100,13 @@ func testApp(t *testing.T, w *world) *App {
 	t.Helper()
 	dir := t.TempDir()
 	p := &priv.Sudo{Enabled: true, Run: w.run}
-	v := vpn.New(vpn.Config{DNS: "10.0.0.1"}, p)
+	v := vpn.New(vpn.Config{DNS: "10.0.0.1", DNSFallback: []string{"9.9.9.9", "1.1.1.1"}, DNSCheck: "example.com"}, p)
+	v.Check = func(s string) vpn.DNSResult {
+		if w.dnsDown[s] {
+			return vpn.DNSResult{Server: s, Err: "timeout"}
+		}
+		return vpn.DNSResult{Server: s, OK: true, RTT: 7 * time.Millisecond}
+	}
 	v.Tool = "wgnord"
 	v.Installed = func() bool { return true }
 	v.Connected = func() bool { return w.vpnUp }
@@ -714,4 +724,447 @@ func TestBrailleGraph(t *testing.T) {
 	}
 	// empty history draws nothing, never panics
 	_ = graph(nil, 10, 3, 0, green, yellow, red)
+}
+
+// lastNameserver is the server most recently piped into resolvconf.
+func (w *world) lastNameserver() string {
+	for i := len(w.calls) - 1; i >= 0; i-- {
+		if strings.Contains(w.calls[i], "resolvconf") {
+			return strings.TrimSpace(strings.TrimPrefix(w.stdins[i], "nameserver"))
+		}
+	}
+	return ""
+}
+
+func TestConnectUsesPrimaryDNSWhenItAnswers(t *testing.T) {
+	w := &world{t: t, authed: true}
+	a := testApp(t, w)
+	boot(a)
+	press(a, "3", "enter")
+	if got := w.lastNameserver(); got != "10.0.0.1" {
+		t.Fatalf("nameserver %q", got)
+	}
+	if a.dnsUsed != "10.0.0.1" {
+		t.Errorf("dnsUsed %q", a.dnsUsed)
+	}
+}
+
+func TestConnectFallsBackWhenPrimaryDNSIsDown(t *testing.T) {
+	w := &world{t: t, authed: true, dnsDown: map[string]bool{"10.0.0.1": true}}
+	a := testApp(t, w)
+	boot(a)
+	press(a, "3", "enter")
+	if got := w.lastNameserver(); got != "9.9.9.9" {
+		t.Fatalf("expected the first fallback, got %q; calls=%v", got, w.calls)
+	}
+	found := false
+	for _, l := range a.logs {
+		found = found || (l.lvl == lvlOK && strings.Contains(l.msg, "9.9.9.9") && strings.Contains(l.msg, "fallback"))
+	}
+	if !found {
+		t.Errorf("the log should say a fallback was used: %+v", a.logs)
+	}
+	press(a, "3")
+	if s := a.plainScreen(); !strings.Contains(s, "9.9.9.9 (fallback)") || !strings.Contains(s, "✗") {
+		t.Errorf("detail panel should show the fallback and the failed probe:\n%s", s)
+	}
+}
+
+func TestConnectUsesSecondFallback(t *testing.T) {
+	w := &world{t: t, authed: true, dnsDown: map[string]bool{"10.0.0.1": true, "9.9.9.9": true}}
+	a := testApp(t, w)
+	boot(a)
+	press(a, "3", "enter")
+	if got := w.lastNameserver(); got != "1.1.1.1" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestConnectKeepsPrimaryWhenNothingAnswers(t *testing.T) {
+	w := &world{t: t, authed: true, dnsDown: map[string]bool{"10.0.0.1": true, "9.9.9.9": true, "1.1.1.1": true}}
+	a := testApp(t, w)
+	boot(a)
+	press(a, "3", "enter")
+	if got := w.lastNameserver(); got != "10.0.0.1" {
+		t.Fatalf("with every probe failing the primary is used, got %q", got)
+	}
+	found := false
+	for _, l := range a.logs {
+		found = found || (l.lvl == lvlErr && strings.Contains(l.msg, "no DNS server answered"))
+	}
+	if !found {
+		t.Error("should warn that nothing answered")
+	}
+}
+
+func TestCheckKeySwitchesToWorkingDNS(t *testing.T) {
+	w := &world{t: t, authed: true}
+	a := testApp(t, w)
+	boot(a)
+	press(a, "3", "enter")
+	if w.lastNameserver() != "10.0.0.1" {
+		t.Fatal("setup")
+	}
+	w.dnsDown = map[string]bool{"10.0.0.1": true} // LAN DNS dies
+	n := len(w.calls)
+	press(a, "t")
+	if got := w.lastNameserver(); got != "9.9.9.9" || len(w.calls) == n {
+		t.Fatalf("t should switch to the fallback, got %q", got)
+	}
+	// and back once the primary recovers
+	w.dnsDown = nil
+	press(a, "t")
+	if got := w.lastNameserver(); got != "10.0.0.1" {
+		t.Fatalf("t should go back to the primary, got %q", got)
+	}
+	// nothing to do when the current server works
+	n = len(w.calls)
+	press(a, "t")
+	if len(w.calls) != n {
+		t.Errorf("a working DNS must not be rewritten: %v", w.calls[n:])
+	}
+}
+
+func TestCheckKeyWhileVPNDownOnlyReports(t *testing.T) {
+	w := &world{t: t, authed: true, dnsDown: map[string]bool{"10.0.0.1": true}}
+	a := testApp(t, w)
+	boot(a)
+	press(a, "3", "t")
+	if w.has("resolvconf") {
+		t.Fatalf("no VPN, so DNS must not be touched: %v", w.calls)
+	}
+	if len(a.dnsResults) != 3 || a.dnsResults[0].OK {
+		t.Fatalf("results should be recorded: %+v", a.dnsResults)
+	}
+	if !strings.Contains(a.plainScreen(), "10.0.0.1") {
+		t.Error("detail should list the probes")
+	}
+}
+
+func TestCheckDisabledUsesPrimaryUntested(t *testing.T) {
+	w := &world{t: t, authed: true, dnsDown: map[string]bool{"10.0.0.1": true}}
+	a := testApp(t, w)
+	a.vpn.Check, a.vpn.CheckName = nil, ""
+	boot(a)
+	press(a, "3", "enter")
+	if got := w.lastNameserver(); got != "10.0.0.1" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// ---------------------------------------------------------------- mouse
+
+func click(a *App, x, y int) {
+	a.handle(keyEvent{key: keyMouse, mx: x, my: y, btn: btnLeft, press: true})
+}
+
+func wheel(a *App, x, y, btn int) {
+	a.handle(keyEvent{key: keyMouse, mx: x, my: y, btn: btn, press: true})
+}
+
+// rowPos is the screen position of row i of panel p.
+func rowPos(a *App, p panelID, i int) (x, y int) {
+	in := a.computeLayout().panels[p].inner()
+	return in.x + 2, in.y + i
+}
+
+func TestParseSGRMouse(t *testing.T) {
+	ks := parseKeys([]byte("\x1b[<0;10;5M\x1b[<0;10;5m\x1b[<64;3;4M\x1b[<65;3;4M\x1b[<2;1;1M\x1b[<32;9;9M\x1b[<4;7;8M"))
+	if len(ks) != 6 { // the motion report (32) is dropped
+		t.Fatalf("%d events: %+v", len(ks), ks)
+	}
+	want := []keyEvent{
+		{key: keyMouse, mx: 9, my: 4, btn: btnLeft, press: true},
+		{key: keyMouse, mx: 9, my: 4, btn: btnLeft, press: false},
+		{key: keyMouse, mx: 2, my: 3, btn: btnWheelUp, press: true},
+		{key: keyMouse, mx: 2, my: 3, btn: btnWheelDown, press: true},
+		{key: keyMouse, mx: 0, my: 0, btn: btnRight, press: true},
+		{key: keyMouse, mx: 6, my: 7, btn: btnLeft, press: true}, // shift stripped
+	}
+	for i := range want {
+		if ks[i] != want[i] {
+			t.Errorf("event %d: %+v want %+v", i, ks[i], want[i])
+		}
+	}
+	// mouse reports mixed with keys, and garbage
+	ks = parseKeys([]byte("j\x1b[<0;1;1Mk\x1b[<1;2M"))
+	if len(ks) != 3 || ks[0].r != 'j' || ks[1].key != keyMouse || ks[2].r != 'k' {
+		t.Errorf("%+v", ks)
+	}
+}
+
+func TestSplitIncompleteMouseSequence(t *testing.T) {
+	done, rest := splitIncomplete([]byte("j\x1b[<0;12"))
+	if string(done) != "j" || string(rest) != "\x1b[<0;12" {
+		t.Fatalf("%q | %q", done, rest)
+	}
+	done, rest = splitIncomplete([]byte("j\x1b[<0;12;5M"))
+	if string(done) != "j\x1b[<0;12;5M" || rest != nil {
+		t.Fatalf("complete sequences stay: %q | %q", done, rest)
+	}
+	if d, r := splitIncomplete([]byte("abc\x1b")); string(d) != "abc\x1b" || r != nil {
+		t.Errorf("a lone ESC is the Esc key: %q | %q", d, r)
+	}
+
+	// across reads the digits must not turn into key presses
+	pr, pw := io.Pipe()
+	ch := make(chan event, 16)
+	go readKeys(pr, ch)
+	pw.Write([]byte("\x1b[<0;1"))
+	pw.Write([]byte("2;5M"))
+	pw.Close()
+	var got []event
+	for ev := range ch {
+		got = append(got, ev)
+		if ev.quit {
+			break
+		}
+	}
+	if len(got) != 2 || got[0].key.key != keyMouse || got[0].key.mx != 11 || got[0].key.my != 4 {
+		t.Fatalf("a split mouse report must arrive as one event: %+v", got)
+	}
+}
+
+func TestClickFocusesPanelAndMovesCursor(t *testing.T) {
+	w := &world{t: t, authed: true}
+	a := testApp(t, w)
+	boot(a)
+	x, y := rowPos(a, pVPN, 2) // third location
+	click(a, x, y)
+	if a.focus != pVPN {
+		t.Fatalf("focus %v", a.focus)
+	}
+	if row, _ := a.current(pVPN); row.key != "poland" {
+		t.Fatalf("cursor on %q", row.key)
+	}
+	if w.vpnUp {
+		t.Fatal("a single click must not connect")
+	}
+	// clicking a panel border or the status panel only focuses
+	sx, sy := rowPos(a, pStatus, 0)
+	click(a, sx, sy)
+	if a.focus != pStatus {
+		t.Fatalf("status click: %v", a.focus)
+	}
+}
+
+func TestClickBelowLastRowOnlyFocuses(t *testing.T) {
+	w := &world{t: t, authed: true}
+	a := testApp(t, w)
+	boot(a)
+	press(a, "2")
+	x, y := rowPos(a, pFirewall, 6) // empty space under the 4 presets
+	click(a, x, y)
+	if a.focus != pFirewall {
+		t.Fatalf("focus %v", a.focus)
+	}
+	if row, _ := a.current(pFirewall); row.key != "localsend" {
+		t.Fatalf("cursor should not move: %q", row.key)
+	}
+}
+
+func TestDoubleClickActsLikeEnter(t *testing.T) {
+	w := &world{t: t, authed: true}
+	a := testApp(t, w)
+	boot(a)
+	x, y := rowPos(a, pFirewall, 1) // Weylus
+	click(a, x, y)
+	if len(w.ports) != 0 {
+		t.Fatal("first click must not open anything")
+	}
+	click(a, x, y)
+	if strings.Join(w.ports, ",") != "tcp 1701,tcp 9001" {
+		t.Fatalf("double-click should open Weylus: %v", w.ports)
+	}
+	click(a, x, y)
+	click(a, x, y)
+	if len(w.ports) != 0 {
+		t.Fatalf("another double-click closes it again: %v", w.ports)
+	}
+}
+
+func TestSlowSecondClickIsNotADoubleClick(t *testing.T) {
+	w := &world{t: t, authed: true}
+	a := testApp(t, w)
+	boot(a)
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+	x, y := rowPos(a, pFirewall, 0)
+	click(a, x, y)
+	now = now.Add(2 * time.Second)
+	click(a, x, y)
+	if len(w.ports) != 0 {
+		t.Fatalf("clicks 2 s apart are two single clicks: %v", w.ports)
+	}
+	// clicking two different rows quickly is not a double-click either
+	x2, y2 := rowPos(a, pFirewall, 1)
+	now = now.Add(2 * time.Second)
+	click(a, x, y)
+	click(a, x2, y2)
+	if len(w.ports) != 0 {
+		t.Fatalf("%v", w.ports)
+	}
+}
+
+func TestDoubleClickOnVPNConnects(t *testing.T) {
+	w := &world{t: t, authed: true}
+	a := testApp(t, w)
+	boot(a)
+	x, y := rowPos(a, pVPN, 1) // Netherlands
+	click(a, x, y)
+	click(a, x, y)
+	if w.vpnArg != "Netherlands" {
+		t.Fatalf("connected to %q", w.vpnArg)
+	}
+}
+
+func TestWheelMovesCursor(t *testing.T) {
+	w := &world{t: t, authed: true}
+	a := testApp(t, w)
+	boot(a)
+	x, y := rowPos(a, pVPN, 0)
+	wheel(a, x, y, btnWheelDown)
+	wheel(a, x, y, btnWheelDown)
+	if a.focus != pVPN {
+		t.Fatalf("wheel over a panel focuses it, focus %v", a.focus)
+	}
+	if row, _ := a.current(pVPN); row.key != "poland" {
+		t.Fatalf("cursor on %q", row.key)
+	}
+	wheel(a, x, y, btnWheelUp)
+	if row, _ := a.current(pVPN); row.key != "netherlands" {
+		t.Fatalf("cursor on %q", row.key)
+	}
+	// over the details pane it scrolls the focused list
+	lay := a.computeLayout()
+	wheel(a, lay.main.x+5, lay.main.y+3, btnWheelDown)
+	if row, _ := a.current(pVPN); row.key != "poland" {
+		t.Fatalf("detail-pane wheel: cursor on %q", row.key)
+	}
+	// and never runs past either end
+	for i := 0; i < 50; i++ {
+		wheel(a, x, y, btnWheelUp)
+	}
+	if row, _ := a.current(pVPN); row.key != "germany" {
+		t.Fatalf("%q", row.key)
+	}
+}
+
+func TestMouseIgnoredWhilePopupOpen(t *testing.T) {
+	w := &world{t: t, password: "pw"}
+	a := testApp(t, w)
+	boot(a) // password popup
+	x, y := rowPos(a, pVPN, 2)
+	click(a, x, y)
+	wheel(a, x, y, btnWheelDown)
+	if a.pop == nil || a.pop.kind != popPassword {
+		t.Fatal("a click must not dismiss the password popup")
+	}
+	if a.focus != pFirewall {
+		t.Errorf("clicks must not reach the panels behind: %v", a.focus)
+	}
+	press(a, "esc")
+
+	// a confirm popup must not be confirmed or closed by the mouse
+	w.authed = true
+	a.queue = nil
+	press(a, "x")
+	click(a, 1, 1)
+	if a.pop == nil || a.pop.kind != popConfirm {
+		t.Fatal("confirm popup should stay")
+	}
+	press(a, "esc")
+}
+
+func TestWheelScrollsHelp(t *testing.T) {
+	w := &world{t: t, authed: true}
+	a := testApp(t, w)
+	boot(a)
+	a.w, a.h = 80, 24
+	press(a, "?")
+	wheel(a, 10, 10, btnWheelDown)
+	if a.pop.scroll != 3 {
+		t.Fatalf("scroll %d", a.pop.scroll)
+	}
+	wheel(a, 10, 10, btnWheelUp)
+	wheel(a, 10, 10, btnWheelUp)
+	if a.pop.scroll != 0 {
+		t.Fatalf("scroll %d", a.pop.scroll)
+	}
+}
+
+func TestClickEndsFilterInput(t *testing.T) {
+	w := &world{t: t, authed: true}
+	a := testApp(t, w)
+	boot(a)
+	press(a, "/", "oll")
+	x, y := rowPos(a, pVPN, 0)
+	click(a, x, y)
+	if a.filtering {
+		t.Fatal("clicking elsewhere ends filter input")
+	}
+	if a.lists[pFirewall].filter != "oll" {
+		t.Errorf("the typed filter is kept: %q", a.lists[pFirewall].filter)
+	}
+	if a.focus != pVPN {
+		t.Errorf("focus %v", a.focus)
+	}
+}
+
+func TestMouseOnTinyTerminalDoesNothing(t *testing.T) {
+	w := &world{t: t, authed: true}
+	a := testApp(t, w)
+	boot(a)
+	a.w, a.h = 40, 10
+	click(a, 3, 3)
+	wheel(a, 3, 3, btnWheelDown)
+}
+
+func TestMouseWorksInNarrowLayout(t *testing.T) {
+	w := &world{t: t, authed: true}
+	a := testApp(t, w)
+	boot(a)
+	a.w, a.h = 80, 30
+	x, y := rowPos(a, pListen, 0)
+	click(a, x, y)
+	if a.focus != pListen {
+		t.Fatalf("focus %v", a.focus)
+	}
+}
+
+// A slow DNS probe must not freeze the screen: the spinner keeps turning
+// and the tick/resize pump keeps being called while it runs.
+func TestSlowDNSCheckAnimatesSpinner(t *testing.T) {
+	w := &world{t: t, authed: true}
+	a := testApp(t, w)
+	boot(a)
+	a.vpn.Check = func(s string) vpn.DNSResult {
+		time.Sleep(150 * time.Millisecond)
+		return vpn.DNSResult{Server: s, OK: true, RTT: time.Millisecond}
+	}
+	var out strings.Builder
+	a.out = &out
+	pumps := 0
+	a.pump = func() { pumps++ }
+
+	press(a, "3", "t")
+
+	frames := 0
+	for _, f := range spinFrames {
+		if strings.Contains(out.String(), f+" Checking DNS") {
+			frames++
+		}
+	}
+	if frames < 2 {
+		t.Errorf("spinner should turn while probing, saw %d distinct frames", frames)
+	}
+	if !strings.Contains(out.String(), "probing…") {
+		t.Error("VPN panel should say it is probing")
+	}
+	if pumps < 2 {
+		t.Errorf("pump called %d times, want it called while waiting", pumps)
+	}
+	if a.busy != "" {
+		t.Errorf("busy not cleared: %q", a.busy)
+	}
 }

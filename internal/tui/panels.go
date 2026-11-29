@@ -443,6 +443,9 @@ func (a *App) vpnDetail() (string, []line) {
 					L = append(L, ln(styled("  $ ", dim), styled(c, cyan)))
 				}
 			}
+			if a.vpn.CheckEnabled() && len(a.vpn.Candidates()) > 1 {
+				L = append(L, ln(styled("  (DNS is checked first; if it doesn't answer: "+strings.Join(a.vpn.Candidates()[1:], ", ")+")", dim)))
+			}
 			if a.vpnUp {
 				L = append(L, ln(styled("  (the current tunnel is closed first)", dim)))
 			}
@@ -460,12 +463,49 @@ func (a *App) vpnDetail() (string, []line) {
 	} else {
 		L = append(L, kv("state", "down"))
 	}
-	if a.vpn.DNS != "" {
-		L = append(L, kv("dns", a.vpn.DNS+" (registered with resolvconf after connect)"))
-	} else {
-		L = append(L, kv("dns", "left alone"))
-	}
+	L = append(L, a.dnsLines()...)
 	return title, L
+}
+
+// dnsLines describes the DNS setup and the result of the last check.
+func (a *App) dnsLines() []line {
+	if a.vpn.DNS == "" {
+		return []line{kv("dns", "left alone")}
+	}
+	var L []line
+	cands := a.vpn.Candidates()
+	L = append(L, kv("dns", cands[0]+" (primary)"))
+	if len(cands) > 1 {
+		L = append(L, kv("fallback", strings.Join(cands[1:], ", ")))
+	}
+	if !a.vpn.CheckEnabled() {
+		return append(L, kv("check", "off (vpn.dns_check = \"\")"))
+	}
+	if a.vpnUp && a.dnsUsed != "" {
+		how := "primary"
+		if a.dnsUsed != a.vpn.DNS {
+			how = "fallback"
+		}
+		L = append(L, kv("in use", a.dnsUsed+" ("+how+")"))
+	}
+	if a.busy != "" && strings.HasPrefix(a.busy, "Checking DNS") {
+		L = append(L, kv("check", a.spinner()+" probing…"))
+	}
+	if len(a.dnsResults) == 0 {
+		if a.busy != "" {
+			return L
+		}
+		return append(L, kv("check", "not run yet — press t"))
+	}
+	L = append(L, kv("checked", ago(a.dnsChecked, a.now())))
+	for _, r := range a.dnsResults {
+		if r.OK {
+			L = append(L, ln(styled("  ✓ ", green), plain(padRight(r.Server, 16)), styled(fmt.Sprintf("%d ms", r.RTT.Milliseconds()), dim)))
+		} else {
+			L = append(L, ln(styled("  ✗ ", red), plain(padRight(r.Server, 16)), styled(r.Err, red)))
+		}
+	}
+	return L
 }
 
 func (a *App) netDetail(w, h int) (string, []line) {

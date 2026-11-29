@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,10 +24,12 @@ var DefaultTOML string
 
 // Config is the merged result.
 type Config struct {
-	Presets   []firewall.Preset
-	DNS       string
-	Locations []vpn.Location
-	Countries []string
+	Presets     []firewall.Preset
+	DNS         string
+	DNSFallback []string
+	DNSCheck    string // name resolved to test a DNS server; "" = don't test
+	Locations   []vpn.Location
+	Countries   []string
 }
 
 // Default returns the built-in configuration. The embedded file is covered
@@ -116,10 +119,12 @@ func parseInto(base Config, src string) (Config, error) {
 	}
 	// Work on a copy so a bad file never half-applies.
 	c := Config{
-		Presets:   append([]firewall.Preset(nil), base.Presets...),
-		DNS:       base.DNS,
-		Locations: append([]vpn.Location(nil), base.Locations...),
-		Countries: append([]string(nil), base.Countries...),
+		Presets:     append([]firewall.Preset(nil), base.Presets...),
+		DNS:         base.DNS,
+		DNSFallback: append([]string(nil), base.DNSFallback...),
+		DNSCheck:    base.DNSCheck,
+		Locations:   append([]vpn.Location(nil), base.Locations...),
+		Countries:   append([]string(nil), base.Countries...),
 	}
 	if err := checkKeys("", doc, "vpn", "firewall", "preset"); err != nil {
 		return base, err
@@ -128,7 +133,7 @@ func parseInto(base Config, src string) (Config, error) {
 	if t, err := table(doc, "vpn"); err != nil {
 		return base, err
 	} else if t != nil {
-		if err := checkKeys("vpn.", t, "dns", "locations", "countries"); err != nil {
+		if err := checkKeys("vpn.", t, "dns", "dns_fallback", "dns_check", "locations", "countries"); err != nil {
 			return base, err
 		}
 		if v, ok := t["dns"]; ok {
@@ -140,6 +145,21 @@ func parseInto(base Config, src string) (Config, error) {
 				return base, fmt.Errorf("vpn.dns: %q is not an IP address", s)
 			}
 			c.DNS = s
+		}
+		if v, ok := t["dns_fallback"]; ok {
+			if c.DNSFallback, err = ipList(v); err != nil {
+				return base, err
+			}
+		}
+		if v, ok := t["dns_check"]; ok {
+			s, ok := v.(string)
+			if !ok {
+				return base, errors.New(`vpn.dns_check must be a domain name (use "" to skip the check)`)
+			}
+			if s = strings.TrimSpace(s); s != "" && !hostRe.MatchString(s) {
+				return base, fmt.Errorf("vpn.dns_check: %q is not a domain name", s)
+			}
+			c.DNSCheck = s
 		}
 		if v, ok := t["locations"]; ok {
 			if c.Locations, err = locations(v); err != nil {
@@ -303,6 +323,27 @@ func locations(v any) ([]vpn.Location, error) {
 			l.Name = arg
 		}
 		out = append(out, l)
+	}
+	return out, nil
+}
+
+var hostRe = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$`)
+
+func ipList(v any) ([]string, error) {
+	list, ok := v.([]any)
+	if !ok {
+		return nil, errors.New("vpn.dns_fallback must be an array of IP addresses")
+	}
+	var out []string
+	for _, item := range list {
+		s, ok := item.(string)
+		if !ok {
+			return nil, fmt.Errorf("vpn.dns_fallback: %v is not a string", item)
+		}
+		if s = strings.TrimSpace(s); net.ParseIP(s) == nil {
+			return nil, fmt.Errorf("vpn.dns_fallback: %q is not an IP address", s)
+		}
+		out = append(out, s)
 	}
 	return out, nil
 }

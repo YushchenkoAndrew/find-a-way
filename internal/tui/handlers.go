@@ -2,6 +2,7 @@ package tui
 
 import (
 	"strings"
+	"time"
 
 	"faw/internal/firewall"
 	"faw/internal/netinfo"
@@ -10,6 +11,10 @@ import (
 func (a *App) handle(k keyEvent) {
 	if k.key == keyCtrlC {
 		a.quit = true
+		return
+	}
+	if k.key == keyMouse {
+		a.mouse(k)
 		return
 	}
 	switch {
@@ -102,6 +107,9 @@ func (a *App) panelKey(r rune) {
 			a.openVPNAdd()
 		case 'd':
 			a.vpnDisconnect()
+		case 't':
+			a.queue = append(a.queue, job{kind: jobDNSCheck})
+			a.runJobs()
 		}
 	case pListen:
 		switch r {
@@ -259,4 +267,92 @@ func (a *App) toggleListener() {
 		return
 	}
 	a.enqueue(job{kind: jobOpen, port: port, label: label})
+}
+
+// ---------------------------------------------------------------- mouse
+
+const doubleClick = 400 * time.Millisecond
+
+// clickAt remembers the last click on a list row. Double-clicks are matched
+// by screen position, not by row: the first click moves focus, which
+// re-flows the panels, so the second click would hit a different row.
+type clickAt struct {
+	valid bool
+	panel panelID
+	x, y  int
+	t     time.Time
+}
+
+// mouse handles a mouse report. Left click focuses a panel and moves the
+// cursor to the clicked row; a second click on the same row within 400 ms
+// does what enter does. The wheel moves the cursor of the panel under the
+// pointer (or of the focused one when the pointer is over the details).
+// Popups are modal: clicks are swallowed, the wheel scrolls the help.
+func (a *App) mouse(k keyEvent) {
+	if !k.press {
+		return
+	}
+	if a.pop != nil {
+		if a.pop.kind == popHelp {
+			switch k.btn {
+			case btnWheelUp:
+				a.pop.scroll = max(a.pop.scroll-3, 0)
+			case btnWheelDown:
+				a.pop.scroll += 3
+			}
+		}
+		return
+	}
+	if a.w < minW || a.h < minH {
+		return
+	}
+	if a.filtering && k.btn == btnLeft {
+		a.filtering = false // keep the typed filter, like enter
+	}
+	if c := a.lastClick; k.btn == btnLeft && c.valid && c.x == k.mx && c.y == k.my && a.now().Sub(c.t) < doubleClick {
+		a.lastClick = clickAt{}
+		if a.focus == c.panel {
+			a.onEnter()
+		}
+		return
+	}
+	lay := a.computeLayout()
+	hit := panelID(-1)
+	for p := panelID(0); p < nPanels; p++ {
+		if lay.panels[p].contains(k.mx, k.my) {
+			hit = p
+		}
+	}
+	switch k.btn {
+	case btnLeft:
+		if hit >= 0 {
+			a.click(hit, lay.panels[hit], k.mx, k.my)
+		}
+	case btnWheelUp, btnWheelDown:
+		delta := 1
+		if k.btn == btnWheelUp {
+			delta = -1
+		}
+		if hit > pStatus {
+			a.setFocus(hit)
+		}
+		a.move(delta)
+	}
+}
+
+func (a *App) click(p panelID, r rect, x, y int) {
+	a.setFocus(p)
+	in := r.inner()
+	if !p.isList() || y < in.y || y >= in.y+in.h {
+		return // the status panel, or a border
+	}
+	row := a.lists[p].scroll + (y - in.y)
+	rows := a.rows(p, 60)
+	if row >= len(rows) {
+		return
+	}
+	ls := &a.lists[p]
+	ls.cursor, ls.curKey = row, rows[row].key
+
+	a.lastClick = clickAt{true, p, x, y, a.now()}
 }

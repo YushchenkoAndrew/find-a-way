@@ -79,7 +79,8 @@ func (a *App) beginPassword(cmd string) {
 func (a *App) submitPassword(pw string) string {
 	a.busy = "Checking password…"
 	a.draw()
-	err := a.priv.Authenticate(pw)
+	var err error
+	a.wait(func() { err = a.priv.Authenticate(pw) })
 	a.busy = ""
 	switch {
 	case errors.Is(err, priv.ErrBadPassword):
@@ -176,6 +177,11 @@ func (a *App) openHelp() {
 			key("r", "refresh everything"),
 			key("?  q", "this help · quit"),
 			ln(),
+			head("Mouse"),
+			key("click", "focus a panel / highlight a row"),
+			key("double-click", "same as enter on that row"),
+			key("wheel", "move the cursor (scrolls this help too)"),
+			ln(),
 			head("Firewall"),
 			key("enter", "open the preset's ports (again: close them)"),
 			key("c", "open a custom port"),
@@ -185,6 +191,7 @@ func (a *App) openHelp() {
 			key("enter", "connect to the location (again: disconnect)"),
 			key("d", "disconnect"),
 			key("n", "connect to another country (tab completes)"),
+			key("t", "check DNS now; switch to a working server if needed"),
 			ln(),
 			head("Network"),
 			key("↑/↓", "choose an interface (graphs on the right)"),

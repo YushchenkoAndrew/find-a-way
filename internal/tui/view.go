@@ -135,7 +135,7 @@ func (a *App) drawStatus(cv *canvas, r rect) {
 	var l line
 	switch {
 	case a.busy != "":
-		l = ln(styled("⟳ "+a.busy, yellow))
+		l = ln(styled(a.spinner()+" "+a.busy, yellow))
 	default:
 		sudo := styled("sudo ✗", yellow)
 		switch {
@@ -260,7 +260,7 @@ func (a *App) hints() []hint {
 	case pFirewall:
 		h = []hint{{"Open/close", "enter"}, {"Custom port", "c"}, {"Reset", "x"}}
 	case pVPN:
-		h = []hint{{"Connect/disconnect", "enter"}, {"Other country", "n"}, {"Disconnect", "d"}}
+		h = []hint{{"Connect/disconnect", "enter"}, {"Other country", "n"}, {"Disconnect", "d"}, {"Check DNS", "t"}}
 	case pListen:
 		h = []hint{{"Open/close port", "enter"}, {"Exposed only", "e"}}
 	case pStatus, pNet:

@@ -4,6 +4,8 @@ package vpn
 
 import (
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +21,10 @@ type Config struct {
 	// DNS server registered with resolvconf after connecting. Empty = leave
 	// DNS alone. Default is the address from the original `wgc` function.
 	DNS string
+	// DNSFallback servers are tried, in order, when DNS doesn't answer.
+	DNSFallback []string
+	// DNSCheck is the name resolved to test a server; "" skips the check.
+	DNSCheck string
 	// Locations is the list shown in the VPN panel (before sorting by last use).
 	Locations []Location
 	// Countries feeds tab-completion when wgnord's own list isn't available.
@@ -47,15 +53,19 @@ type Client struct {
 	Resolvconf string // resolvconf
 	Iface      string // interface wgnord creates
 	DNS        string
+	Fallback   []string
+	CheckName  string
 	P          *priv.Sudo
 
 	// Test hooks; nil means the real thing.
 	Installed func() bool
 	Connected func() bool
+	Check     func(server string) DNSResult
 }
 
 func New(cfg Config, p *priv.Sudo) *Client {
-	return &Client{Tool: "wgnord", Resolvconf: "resolvconf", Iface: "wgnord", DNS: cfg.DNS, P: p}
+	return &Client{Tool: "wgnord", Resolvconf: "resolvconf", Iface: "wgnord",
+		DNS: cfg.DNS, Fallback: cfg.DNSFallback, CheckName: cfg.DNSCheck, P: p}
 }
 
 // Available reports whether wgnord is installed.
@@ -90,13 +100,16 @@ func (c *Client) Connect(country string) error {
 	return err
 }
 
-// SetDNS registers the DNS server exclusively for the VPN interface
-// (printf 'nameserver X' | resolvconf -a wgnord -m 0 -x). No-op if DNS is "".
-func (c *Client) SetDNS() error {
-	if c.DNS == "" {
+// SetDNS registers server exclusively for the VPN interface
+// (printf 'nameserver X' | resolvconf -a wgnord -m 0 -x). No-op if server is "".
+func (c *Client) SetDNS(server string) error {
+	if server == "" {
 		return nil
 	}
-	_, err := c.P.Exec(15*time.Second, "nameserver "+c.DNS+"\n", c.Resolvconf, "-a", c.Iface, "-m", "0", "-x")
+	if net.ParseIP(server) == nil {
+		return fmt.Errorf("%q is not an IP address", server)
+	}
+	_, err := c.P.Exec(15*time.Second, "nameserver "+server+"\n", c.Resolvconf, "-a", c.Iface, "-m", "0", "-x")
 	return err
 }
 

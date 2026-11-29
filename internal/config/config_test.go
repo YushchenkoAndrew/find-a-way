@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -37,14 +38,16 @@ func TestDefaults(t *testing.T) {
 		}
 	}
 
-	if c.DNS != "192.168.0.106" {
-		t.Errorf("dns = %q", c.DNS)
+	// default.toml is meant to be edited, so only check that the values
+	// are present and well-formed, never what they are.
+	if net.ParseIP(c.DNS) == nil {
+		t.Errorf("dns = %q, want an IP", c.DNS)
 	}
-	if len(c.Locations) < 8 || c.Locations[0].Arg != "Germany" {
+	if len(c.Locations) == 0 || c.Locations[0].Arg == "" {
 		t.Errorf("default locations = %+v", c.Locations)
 	}
-	if len(c.Countries) < 40 {
-		t.Errorf("default countries has only %d entries", len(c.Countries))
+	if len(c.Countries) == 0 {
+		t.Error("default countries is empty")
 	}
 	// Every default location must be completable.
 	in := map[string]bool{}
@@ -72,7 +75,7 @@ func write(t *testing.T, body string) string {
 
 func TestLoadMissingFile(t *testing.T) {
 	c, warns := Load(filepath.Join(t.TempDir(), "nope.toml"))
-	if len(warns) != 0 || len(c.Presets) != 4 {
+	if len(warns) != 0 || len(c.Presets) != len(Default().Presets) {
 		t.Errorf("missing file: %d presets, warnings %v", len(c.Presets), warns)
 	}
 }
@@ -106,8 +109,8 @@ ports = ["22000/both", "21027/udp"]
 	if !reflect.DeepEqual(c.Countries, []string{"Ukraine", "Germany"}) {
 		t.Errorf("countries = %v", c.Countries)
 	}
-	if len(c.Presets) != 5 {
-		t.Fatalf("want 4 defaults (one replaced) + 1 new = 5, got %d: %+v", len(c.Presets), c.Presets)
+	if len(c.Presets) != len(Default().Presets)+1 {
+		t.Fatalf("want the defaults (one replaced) + 1 new, got %d: %+v", len(c.Presets), c.Presets)
 	}
 	var oll, sync *firewall.Preset
 	for i := range c.Presets {
@@ -162,13 +165,17 @@ func TestLoadErrorsFallBackToDefaults(t *testing.T) {
 		"location type":  "[vpn]\nlocations=[5]\n",
 		"preset table":   "preset = 3\n",
 		"replace type":   "[firewall]\nreplace_defaults = \"yes\"\n",
+		"bad fallback":   "[vpn]\ndns_fallback = [\"quad9\"]\n",
+		"fallback type":  "[vpn]\ndns_fallback = \"9.9.9.9\"\n",
+		"bad check":      "[vpn]\ndns_check = \"exa mple;com\"\n",
+		"check type":     "[vpn]\ndns_check = 5\n",
 	}
 	for name, body := range bad {
 		c, warns := Load(write(t, body))
 		if len(warns) == 0 || !strings.Contains(warns[len(warns)-1], "using defaults") {
 			t.Errorf("%s: want a 'using defaults' warning, got %v", name, warns)
 		}
-		if len(c.Presets) != 4 || c.DNS != "192.168.0.106" {
+		if def := Default(); len(c.Presets) != len(def.Presets) || c.DNS != def.DNS {
 			t.Errorf("%s: should fall back to untouched defaults, got %d presets dns %q", name, len(c.Presets), c.DNS)
 		}
 	}
@@ -215,5 +222,83 @@ func TestWriteDefault(t *testing.T) {
 	}
 	if data, _ = os.ReadFile(path); string(data) != "# mine\n" {
 		t.Error("existing file was modified")
+	}
+}
+
+func TestDNSFallbackSettings(t *testing.T) {
+	d := Default()
+	for _, ip := range d.DNSFallback {
+		if net.ParseIP(ip) == nil {
+			t.Fatalf("default fallback %q is not an IP", ip)
+		}
+	}
+	if d.DNSCheck != "" && !strings.Contains(d.DNSCheck, ".") {
+		t.Fatalf("default dns_check %q is not a domain", d.DNSCheck)
+	}
+	c, warns := Load(write(t, "[vpn]\ndns_fallback = [\"8.8.8.8\", \"2606:4700:4700::1111\"]\ndns_check = \"nordvpn.com\"\n"))
+	if len(warns) != 0 {
+		t.Fatal(warns)
+	}
+	if len(c.DNSFallback) != 2 || c.DNSFallback[0] != "8.8.8.8" || c.DNSCheck != "nordvpn.com" {
+		t.Fatalf("%v %q", c.DNSFallback, c.DNSCheck)
+	}
+	if c.DNS != d.DNS {
+		t.Errorf("primary should be untouched, got %q", c.DNS)
+	}
+	// "" switches the check off; an empty list removes the fallbacks
+	c, warns = Load(write(t, "[vpn]\ndns_fallback = []\ndns_check = \"\"\n"))
+	if len(warns) != 0 || len(c.DNSFallback) != 0 || c.DNSCheck != "" {
+		t.Fatalf("%v %v %q", warns, c.DNSFallback, c.DNSCheck)
+	}
+}
+
+// What pkgs.formats.toml writes for the home-manager module's settings
+// (older python-toml style with trailing commas, and the tomlkit style).
+func TestGeneratedTOMLLoads(t *testing.T) {
+	docs := map[string]string{
+		"python-toml": `[vpn]
+dns = "192.168.0.106"
+dns_fallback = [ "9.9.9.9", "1.1.1.1",]
+locations = [ "Germany", "Poland",]
+
+[[preset]]
+description = "local LLM"
+name = "Ollama"
+ports = [ "11434/tcp",]
+
+[[preset]]
+name = "Syncthing"
+ports = [ "22000/tcp", "22000/udp",]
+`,
+		"tomlkit-aot": `[vpn]
+dns = "192.168.0.106"
+dns_fallback = ["9.9.9.9", "1.1.1.1"]
+
+[[vpn.locations]]
+name = "Work"
+country = "Germany"
+
+[[vpn.locations]]
+name = "Home"
+country = "Poland"
+
+[[preset]]
+name = "Ollama"
+ports = ["11434/tcp"]
+
+[[preset]]
+name = "Syncthing"
+ports = ["22000/tcp", "22000/udp"]
+`,
+	}
+	for name, body := range docs {
+		c, warns := Load(write(t, body))
+		if len(warns) != 0 {
+			t.Errorf("%s: %v", name, warns)
+			continue
+		}
+		if len(c.DNSFallback) != 2 || len(c.Locations) != 2 || len(c.Presets) != len(Default().Presets)+1 {
+			t.Errorf("%s: fallback=%v locations=%d presets=%d", name, c.DNSFallback, len(c.Locations), len(c.Presets))
+		}
 	}
 }
