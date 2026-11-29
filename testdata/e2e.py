@@ -1,0 +1,166 @@
+"""pty end-to-end test: drives the real binary against the fakes in testdata/.
+Needs root (it drops to uid 65534 so sudo handling is exercised) and setpriv.
+Usage: make e2e"""
+import os, pty, re, select, struct, fcntl, termios, time, sys, shutil, json
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.environ.get("FAW_BIN", "/tmp/faw")
+
+STATE = "/tmp/e2e-fw-state"; TICKET = "/tmp/e2e-sudo-ticket"
+for f in (STATE, TICKET):
+    if os.path.exists(f): os.remove(f)
+open(STATE, "w").close(); os.chmod(STATE, 0o666)
+for d in ("/tmp/e2e-net", "/tmp/nocfg", "/tmp/e2estate"):
+    shutil.rmtree(d, ignore_errors=True)
+os.makedirs("/tmp/e2ebin", exist_ok=True); os.makedirs("/tmp/e2e-net"); os.makedirs("/tmp/nocfg/faw"); os.makedirs("/tmp/e2estate")
+for d in ("/tmp/e2e-net", "/tmp/e2estate"): os.chmod(d, 0o777)
+for f in ("/tmp/e2e-wg.log", "/tmp/e2e-resolv"):
+    if os.path.exists(f): os.remove(f)
+    open(f, "w").close(); os.chmod(f, 0o666)
+for n, t in (("wgnord", "fake-wgnord"), ("resolvconf", "fake-resolvconf"), ("sudo", "fake-sudo")):
+    link = "/tmp/e2ebin/" + n
+    if os.path.lexists(link): os.remove(link)
+    os.symlink(ROOT + "/testdata/" + t, link)
+env = {
+    "FAW_SYS_NET_DIR": "/tmp/e2e-net", "FAKE_WG_LOG": "/tmp/e2e-wg.log", "FAKE_RESOLV": "/tmp/e2e-resolv",
+    "XDG_STATE_HOME": "/tmp/e2estate", "PATH": "/tmp/e2ebin:/usr/bin:/bin",
+    "TERM": "xterm-256color", "HOME": "/tmp", "XDG_CONFIG_HOME": "/tmp/nocfg",
+    "FAKE_FW_STATE": STATE, "FAKE_SUDO_TICKET": TICKET,
+}
+ROWS, COLS = 36, 120
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvpe("setpriv", ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups",
+        BIN, "-tool", ROOT + "/testdata/fake-nixos-firewall-tool"], env)
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+
+raw = b""
+class Term:
+    """Just enough of a terminal to replay faw's frames: CUP, SGR, ED."""
+    def __init__(s, r, c): s.resize(r, c)
+    def resize(s, r, c): s.r, s.c = r, c; s.g = [[" "] * c for _ in range(r)]; s.y = s.x = 0
+    def feed(s, data):
+        t = data.decode("utf8", "replace"); i = 0
+        while i < len(t):
+            ch = t[i]
+            if ch == "\x1b":
+                m = re.match(r"\x1b\[([0-9;?]*)([A-Za-z])", t[i:])
+                if m:
+                    p, k = m.groups(); i += m.end()
+                    if k == "H":
+                        a = [int(v) if v else 1 for v in p.split(";")] if p else [1, 1]
+                        s.y, s.x = a[0] - 1, (a[1] if len(a) > 1 else 1) - 1
+                    elif k == "J" and p == "2": s.g = [[" "] * s.c for _ in range(s.r)]
+                    continue
+                i += 1; continue
+            if ch == "\r": s.x = 0
+            elif ch == "\n": s.y += 1
+            elif 0 <= s.y < s.r and 0 <= s.x < s.c:
+                s.g[s.y][s.x] = ch; s.x += 1
+            i += 1
+    def text(s): return "\n".join("".join(r).rstrip() for r in s.g)
+term = Term(ROWS, COLS)
+
+def pump(t=0.6):
+    global raw
+    end = time.time() + t
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            try: d = os.read(fd, 65536)
+            except OSError: return
+            if not d: return
+            raw += d; term.feed(d)
+def screen(): return term.text()
+def send(s, t=0.5): os.write(fd, s.encode()); pump(t)
+def show(title): print(f"\n===== {title} =====\n{screen()}")
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond: check.failed = True
+check.failed = False
+
+pump(1.2)
+show("startup")
+check("sudo password" in screen() and "Password:" in screen(), "password popup floats over the UI at startup")
+check("[2] Firewall" in screen() and "LocalSend" in screen(), "panels still visible behind the popup")
+send("wrong\r", 0.8)
+check("ncorrect" in screen() or "try again" in screen().lower(), "wrong password rejected inside the popup")
+send("\x7f" * 5 + "secret\r", 1.2)
+show("after auth")
+check("sudo password" not in screen(), "popup closed after the right password")
+check("sudo ✓" in screen(), "status panel shows sudo ✓")
+check(re.search(r"\[ \] LocalSend.*closed", screen()) is not None, "presets read as closed")
+check("secret" not in screen(), "password never drawn on screen")
+
+# enter opens, enter again closes
+send("\r", 1.2)
+check(re.search(r"\[✓\] LocalSend.*open", screen()) is not None, "enter opens LocalSend")
+check("--dport 53317" in open(STATE).read(), "fake firewall got LocalSend")
+send("j"); send("\r", 1.2)
+check("--dport 1701" in open(STATE).read(), "enter on Weylus opens it too")
+send("\r", 1.8)
+state = open(STATE).read()
+check("--dport 1701" not in state and "--dport 9001" not in state, "enter again closes Weylus")
+check("--dport 53317" in state, "closing Weylus keeps LocalSend open (re-opened after the reset)")
+check(re.search(r"\[✓\] LocalSend", screen()) is not None and re.search(r"\[ \] Weylus", screen()) is not None, "rows reflect it")
+check("re-opened your other runtime ports" in screen(), "command log says what was re-opened")
+send("k", 0.3)
+
+send("c", 0.4); send("9090/udp"); send("\r", 1.0)
+check("--dport 9090" in open(STATE).read(), "custom port opened")
+
+# filter
+send("/", 0.3); send("oll", 0.4)
+check("Filter: oll" in screen() and "] Weylus" not in screen() and "] Ollama" in screen(), "filter narrows the list")
+send("\x1b", 0.4)
+check("] Weylus" in screen(), "esc clears the filter")
+
+# VPN
+send("3", 0.4)
+send("j"); send("\r", 1.6)   # Netherlands
+show("after VPN connect")
+check(os.path.isdir("/tmp/e2e-net/wgnord"), "fake tunnel exists")
+check("nameserver 192.168.0.106" in open("/tmp/e2e-resolv").read(), "resolvconf got the nameserver on stdin")
+check("-a wgnord -m 0 -x" in open("/tmp/e2e-wg.log").read(), "resolvconf called with the original flags")
+check("sudo wgnord c Netherlands" in screen(), "log shows `sudo wgnord c Netherlands`")
+hist = json.load(open("/tmp/e2estate/faw/vpn-history.json"))
+check("netherlands" in json.dumps(hist).lower(), "last-used persisted")
+check(re.search(r"●.*Netherlands", screen()) is not None, "connected location marked ●")
+send("\r", 1.2)
+check(not os.path.exists("/tmp/e2e-net/wgnord"), "enter on the connected location disconnects")
+check("Netherlands" in screen().split("[3] VPN")[1].split("\n")[1], "most recently used sorts to the top")
+send("n", 0.4); send("swe\t", 0.4)
+check("Sweden" in screen(), "tab completes country")
+send("\r", 1.6)
+check(os.path.isdir("/tmp/e2e-net/wgnord") and "wgnord c Sweden" in open("/tmp/e2e-wg.log").read(), "custom country connects")
+send("d", 1.0)
+
+# h / l move between panels
+send("2", 0.3); send("l", 0.4)
+check(re.search(r"\[3\] VPN", screen()) and "Connect/disconnect: enter" in screen(), "l moves down to the VPN panel")
+send("h", 0.4)
+check("Open/close: enter" in screen(), "h moves back up to Firewall")
+
+# network + listeners panels
+send("4", 0.8); show("network")
+check("Download" in screen() or "↓" in screen(), "network panel renders traffic")
+send("5", 0.8); show("listeners")
+check("Listener" in screen() or "LISTEN" in screen().upper(), "listeners panel renders")
+
+# resize + narrow layout
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0)); term.resize(24, 80); pump(0.9)
+show("80x24")
+check("[2] Firewall" in screen() and "Quit: q" in screen(), "narrow layout renders")
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0)); term.resize(ROWS, COLS); pump(0.9)
+
+send("2", 0.3); send("x", 0.4)
+check("Reset firewall" in screen(), "reset asks for confirmation")
+send("y", 1.2)
+check(open(STATE).read().strip() == "", "reset cleared the fake firewall")
+
+send("q", 0.8); pump(0.5)
+_, status = os.waitpid(pid, 0)
+check(os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, "exits 0 on q")
+check(b"\x1b[?1049l" in raw and b"\x1b[?25h" in raw, "alt screen left and cursor restored")
+print("\nRESULT:", "FAILED" if check.failed else "ALL PASSED")
+sys.exit(1 if check.failed else 0)

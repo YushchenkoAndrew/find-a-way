@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Stand-in for nixos-firewall-tool, for developing/testing faw without
+# touching a real firewall. State lives in $FAKE_FW_STATE (iptables -S style).
+state="${FAKE_FW_STATE:-/tmp/faw-fake-state}"
+touch "$state"
+case "$1" in
+  open)
+    [[ "$2" =~ ^(tcp|udp)$ && "$3" =~ ^[0-9]+$ ]] || { echo "usage: open <tcp|udp> <port>" >&2; exit 1; }
+    [[ "$3" == "13" ]] && { echo "fake: refusing port 13" >&2; exit 1; }
+    echo "-A nixos-fw -p $2 -m $2 --dport $3 -j nixos-fw-accept" >> "$state"
+    ;;
+  show)
+    echo "-N nixos-fw"
+    echo "-A nixos-fw -i lo -j nixos-fw-accept"
+    cat "$state"
+    echo "-A nixos-fw -j nixos-fw-log-refuse"
+    ;;
+  reset)
+    : > "$state"
+    ;;
+  *)
+    echo "usage: $0 open <tcp|udp> <port> | show | reset" >&2
+    exit 1
+    ;;
+esac

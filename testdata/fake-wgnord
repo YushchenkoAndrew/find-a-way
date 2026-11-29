@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Stand-in for wgnord. The "tunnel" is a directory in $FAW_SYS_NET_DIR, which
+# is what faw looks at (instead of /sys/class/net) when that variable is set.
+net="${FAW_SYS_NET_DIR:?set FAW_SYS_NET_DIR}"
+echo "wgnord $*" >> "${FAKE_WG_LOG:-/tmp/faw-fake-wg.log}"
+case "$1" in
+  c)
+    [[ -n "$2" && "$2" != "xx" ]] || { echo "wgnord: unknown country '$2'" >&2; exit 1; }
+    mkdir -p "$net/wgnord" ;;
+  d)
+    [[ -d "$net/wgnord" ]] || { echo "wgnord: not connected" >&2; exit 1; }
+    rm -rf "$net/wgnord" ;;
+  *) echo "usage: $0 c <country> | d" >&2; exit 1 ;;
+esac

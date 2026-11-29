@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Stand-in for resolvconf: records its arguments and the nameserver from stdin.
+echo "resolvconf $*" >> "${FAKE_WG_LOG:-/tmp/faw-fake-wg.log}"
+cat >> "${FAKE_RESOLV:-/tmp/faw-fake-resolv}"

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Minimal sudo stand-in: password is "secret"; ticket kept in $FAKE_SUDO_TICKET.
+ticket="${FAKE_SUDO_TICKET:-/tmp/faw-fake-sudo-ticket}"
+if [[ "$1" == "-S" ]]; then            # sudo -S -p '' -v   (password on stdin)
+  read -r pw
+  if [[ "$pw" == "secret" ]]; then touch "$ticket"; exit 0; fi
+  echo "sudo: 1 incorrect password attempt" >&2; exit 1
+fi
+if [[ "$1" == "-n" ]]; then            # sudo -n cmd args...
+  shift
+  [[ -e "$ticket" ]] || { echo "sudo: a password is required" >&2; exit 1; }
+  exec "$@"
+fi
+exec "$@"

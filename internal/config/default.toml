@@ -1,0 +1,63 @@
+# faw configuration.
+#
+# This file ships inside the binary as the defaults. Your own
+# ~/.config/faw/config.toml is merged on top of it:
+#   * [[preset]]      same name replaces a default preset, new names are added
+#   * vpn.locations   replaces the default list
+#   * vpn.countries   replaces the tab-completion list
+#   * vpn.dns         replaces the DNS server
+# Create an editable copy with:  faw -init-config
+
+[vpn]
+# DNS server registered with resolvconf after connecting (the `resolvconf -a
+# wgnord -m 0 -x` step of your old wgc). Use "" to leave DNS alone.
+dns = "192.168.0.106"
+
+# Locations shown in the VPN panel. They are passed to `wgnord c`, which
+# matches country names case-insensitively. Locations you have connected to
+# are added automatically, and the list is sorted by last use.
+# An entry is either a name or { name = "Work", country = "Germany" }.
+locations = [
+  "Germany",
+  "Netherlands",
+  "Poland",
+  "United Kingdom",
+  "United States",
+  "France",
+  "Sweden",
+  "Switzerland",
+  "Canada",
+  "Japan",
+]
+
+# Countries offered by <tab> completion when adding a location. faw reads
+# wgnord's own list from /var/lib/wgnord/countries.txt when it exists and
+# falls back to this one.
+countries = [
+  "Albania", "Argentina", "Australia", "Austria", "Belgium", "Brazil",
+  "Bulgaria", "Canada", "Chile", "Croatia", "Czech Republic", "Denmark",
+  "Estonia", "Finland", "France", "Germany", "Greece", "Hong Kong",
+  "Hungary", "Iceland", "India", "Ireland", "Israel", "Italy", "Japan",
+  "Latvia", "Lithuania", "Luxembourg", "Mexico", "Netherlands",
+  "New Zealand", "Norway", "Poland", "Portugal", "Romania", "Serbia",
+  "Singapore", "Slovakia", "Slovenia", "South Africa", "South Korea",
+  "Spain", "Sweden", "Switzerland", "Turkey", "Ukraine", "United Kingdom",
+  "United States",
+]
+
+# Firewall presets. ports are "<port>/<tcp|udp|both>" (tcp if omitted).
+[[preset]]
+name = "LocalSend"
+ports = ["53317/tcp", "53317/udp"]
+
+[[preset]]
+name = "Weylus"
+ports = ["1701/tcp", "9001/tcp"]
+
+[[preset]]
+name = "SlimeVR"
+ports = ["6969/udp"]
+
+[[preset]]
+name = "Ollama"
+ports = ["11434/tcp"]
