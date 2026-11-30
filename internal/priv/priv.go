@@ -58,7 +58,7 @@ func (s *Sudo) Exec(timeout time.Duration, stdin, name string, args ...string) (
 	if err == nil {
 		return out, nil
 	}
-	if s.Enabled && needsAuth(out) {
+	if s.Enabled && NeedsAuth(out) {
 		return out, ErrAuth
 	}
 	if ctx.Err() == context.DeadlineExceeded {
@@ -113,7 +113,8 @@ func (s *Sudo) Authenticate(password string) error {
 	return errors.New(firstLine(out, err))
 }
 
-func needsAuth(out string) bool {
+// NeedsAuth reports whether sudo output says it wants a password.
+func NeedsAuth(out string) bool {
 	return strings.Contains(out, "a password is required") ||
 		strings.Contains(out, "a terminal is required")
 }

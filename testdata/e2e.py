@@ -1,7 +1,7 @@
 """pty end-to-end test: drives the real binary against the fakes in testdata/.
 Needs root (it drops to uid 65534 so sudo handling is exercised) and setpriv.
 Usage: make e2e"""
-import os, pty, re, select, socket, struct, fcntl, termios, threading, time, sys, shutil, json
+import subprocess, os, pty, re, select, socket, struct, fcntl, termios, threading, time, sys, shutil, json
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.environ.get("FAW_BIN", "/tmp/faw")
@@ -53,7 +53,9 @@ env = {
 ROWS, COLS = 36, 120
 pid, fd = pty.fork()
 if pid == 0:
+    # CAP_NET_RAW stands in for what the real sudo would give the capture helper.
     os.execvpe("setpriv", ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups",
+        "--inh-caps=+net_raw", "--ambient-caps=+net_raw",
         BIN, "-tool", ROOT + "/testdata/fake-nixos-firewall-tool"], env)
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
 
@@ -210,6 +212,65 @@ send("2", 0.3); send("x", 0.4)
 check("Reset firewall" in screen(), "reset asks for confirmation")
 send("y", 1.2)
 check(open(STATE).read().strip() == "", "reset cleared the fake firewall")
+
+# ---- packet capture: the real helper, a real AF_PACKET socket, loopback traffic
+def dns_query(name, ident):
+    q = struct.pack(">HHHHHH", ident, 0x0100, 1, 0, 0, 0)
+    for part in name.split("."): q += bytes([len(part)]) + part.encode()
+    return q + b"\x00\x00\x01\x00\x01"
+cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+stop_traffic = threading.Event()
+def traffic():
+    i = 0
+    while not stop_traffic.is_set():
+        i += 1
+        cli.sendto(dns_query("capture.test", 0x4000 + i), ("127.0.0.77", 53))
+        time.sleep(0.1)
+threading.Thread(target=traffic, daemon=True).start()
+# live preview under the Listeners panel: the fake DNS server listens on 127.0.0.77:53
+send("5", 0.5); send("/", 0.3); send("udp 53", 0.5); send("\r", 0.5)
+send("v", 2.0); show("listener preview")
+check("Live traffic" in screen() and "udp port 53" in screen() and "● live" in screen(), "v starts the live preview for the highlighted listener")
+check("DNS Standard query 0x4" in screen() and "127.0.0.77:53" in screen(), "the preview shows the DNS traffic of that port")
+send("2", 0.4); send("5", 0.4)   # history survives a panel switch
+check("DNS Standard query 0x4" in screen() and "● cap" in screen(), "the preview keeps running and its history while switching panels")
+send("L", 0.8); show("traffic pane")
+check("Packets" in screen() and "Details" in screen() and "Domain Name System" in screen(), "L opens the traffic pane with packet details")
+send("d", 0.5); show("traffic pane data")
+check("Data" in screen() and "capture" in screen() and "d: back" in screen(), "d shows the payload of the packet as text")
+send("d", 0.4)
+send(" ", 0.4)
+check("paused" in screen(), "space pauses the traffic pane")
+send(" ", 0.3)
+send("H", 0.5)
+check("Live traffic" in screen() and "● cap" in screen(), "H goes back to the panels, capture still on")
+send("p", 2.0)
+check("Filter /: udp port 53" in screen(), "p from a listener opens the packet view filtered to its port")
+send("\x1b", 0.4)    # clear the filter
+send("q", 0.6)
+check(subprocess.run(["pgrep", "-f", "capture-helper"], capture_output=True).returncode != 0, "the preview helper is gone too")
+send("\x1b", 0.3)    # clear the listener filter
+send("2", 0.3)
+send("p", 2.0); show("packets")
+check("Packets" in screen() and "● live" in screen(), "p opens the packet view and the capture runs")
+check("Standard query 0x4" in screen() and "capture.test" in screen(), "DNS queries on loopback show up")
+check("Standard query response" in screen() and "A capture.test A 1.2.3.4" in screen(), "and the answers, decoded")
+check("Domain Name System" in screen() and "Query: capture.test" in screen(), "details of the selected packet")
+check("0000  " in screen(), "hex dump of the selected packet")
+send("/", 0.3); send("udp and not dns", 0.6)
+check("0 shown" in screen() or "no packet matches" in screen(), "a filter that excludes everything empties the list")
+send("\x7f" * 15, 0.3); send("dst port 53", 0.4); send("\r", 0.6)
+check("Standard query 0x4" in screen() and "Standard query response" not in screen().split("Details")[0], "dst port 53 keeps the queries, drops the answers")
+send("\x1b", 0.5)                                   # first esc clears the filter
+check("Packets" in screen(), "esc with a filter clears it and stays")
+send(" ", 0.5)
+check("⏸ paused" in screen(), "space pauses")
+send(" ", 0.3)
+stop_traffic.set()
+send("q", 0.8)
+check("[2] Firewall" in screen() and "Packets" not in screen().split("[2] Firewall")[0], "q goes back to the panels")
+time.sleep(0.5)
+check(subprocess.run(["pgrep", "-f", "capture-helper"], capture_output=True).returncode != 0, "the capture helper process is gone")
 
 send("q", 0.8); pump(0.5)
 _, status = os.waitpid(pid, 0)

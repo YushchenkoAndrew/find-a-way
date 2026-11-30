@@ -6,6 +6,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"faw/internal/config"
@@ -108,6 +109,7 @@ type Deps struct {
 	Now        func() time.Time
 	Version    string
 	NoMouse    bool // leave the mouse to the terminal
+	Capture    *CaptureDeps
 }
 
 // App is the whole UI state. All methods run on the single event-loop
@@ -155,7 +157,13 @@ type App struct {
 	busy  string
 	spinN int    // spinner frame, advanced while a slow step runs
 	pump  func() // set by Run: keeps ticks/resizes flowing during wait
-	logs  []logEntry
+
+	capDeps   *CaptureDeps
+	cap       *capView    // the packet view, while it is open
+	peek      *capView    // the listener traffic pane, while capturing
+	capLive   atomic.Bool // read by Run's redraw ticker
+	afterAuth func()      // run once the sudo password has been accepted
+	logs      []logEntry
 
 	pop *popup
 
@@ -168,7 +176,7 @@ type App struct {
 func newApp(d Deps) *App {
 	a := &App{
 		cfg: d.Config, cfgPath: d.ConfigPath, fw: d.FW, vpn: d.VPN, priv: d.Priv,
-		sys: d.Sys, now: d.Now, version: d.Version,
+		sys: d.Sys, now: d.Now, version: d.Version, capDeps: d.Capture,
 		hist: vpn.LoadHistory(d.HistPath), histPath: d.HistPath, countries: d.Countries,
 		focus: pFirewall,
 		mon:   netinfo.NewMonitor(300), ifInfo: map[string]netinfo.Info{},

@@ -231,7 +231,7 @@ func (a *App) netRows(w int) []listRow {
 // ---------------------------------------------------------------- listeners
 
 func (a *App) listenerKey(l netinfo.Listener) string {
-	return fmt.Sprintf("%s/%d/%d/%s", l.Proto, l.Port, l.PID, l.Addr)
+	return fmt.Sprintf("%s/%d/%s", l.Proto, l.Port, l.Addr) // not the pid: it can flicker between refreshes
 }
 
 // listenerState says how the firewall treats a listener.
@@ -371,7 +371,7 @@ func (a *App) detail(w, h int) (string, []line) {
 	case pNet:
 		return a.netDetail(w, h)
 	case pListen:
-		return a.listenDetail()
+		return a.listenDetail(w, h)
 	}
 	return "Overview", a.overview()
 }
@@ -563,7 +563,7 @@ func (a *App) netDetail(w, h int) (string, []line) {
 	return "Network: " + name, L
 }
 
-func (a *App) listenDetail() (string, []line) {
+func (a *App) listenDetail(w, h int) (string, []line) {
 	row, ok := a.current(pListen)
 	if !ok {
 		msg := "No listening sockets match."
@@ -602,8 +602,9 @@ func (a *App) listenDetail() (string, []line) {
 	}[text]
 	L = append(L, ln(styled(padRight("firewall", 11), dim), styled(fwText, st)))
 	if text == "closed" {
-		L = append(L, ln(), ln(styled("  press o to open "+firewall.Port{Proto: firewall.Proto(l.Proto), Num: l.Port}.String(), dim)))
+		L = append(L, ln(), ln(styled("  press enter to open "+firewall.Port{Proto: firewall.Proto(l.Proto), Num: l.Port}.String(), dim)))
 	}
+	L = append(L, a.peekLines(l, w, h-len(L))...)
 	return fmt.Sprintf("Listener: %s %d", l.ProtoLabel(), l.Port), L
 }
 
@@ -664,8 +665,19 @@ func (a *App) overview() []line {
 		kv("firewall", filepath.Base(a.fw.Tool)+" · "+rules),
 		kv("vpn", vpnS),
 		kv("network", fmt.Sprintf("%d interfaces · default route %s", len(a.mon.Names()), defRoute)),
+		kv("capture", a.captureStatus()),
 		kv("listeners", fmt.Sprintf("%d sockets · %d reachable from the network", len(a.listeners), exposed)),
 		ln(),
 		ln(styled("Press ? for keybindings. Number keys 1-5 or ←/→ switch panels.", dim)),
 	}
+}
+
+func (a *App) captureStatus() string {
+	switch {
+	case a.cap != nil:
+		return "packet view open"
+	case a.peek != nil:
+		return "listener traffic on (v on the Listeners panel stops it)"
+	}
+	return "off"
 }

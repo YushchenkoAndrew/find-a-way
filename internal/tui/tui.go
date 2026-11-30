@@ -72,6 +72,21 @@ func Run(d Deps) error {
 		}
 	}()
 
+	// The packet view wants frequent redraws; the 1 s tick is too slow.
+	go func() {
+		t := time.NewTicker(150 * time.Millisecond)
+		defer t.Stop()
+		for range t.C {
+			if a.capLive.Load() {
+				select {
+				case events <- event{redraw: true}:
+				default:
+				}
+			}
+		}
+	}()
+	defer func() { a.closeCapture(); a.stopPeek() }()
+
 	// While a slow step runs (DNS probes, password check) the main loop is
 	// inside App.wait; this keeps traffic sampling and resizes going and
 	// throws away keys typed in the meantime.
@@ -111,6 +126,9 @@ func Run(d Deps) error {
 			a.draw()
 		case ev.tick:
 			a.tick()
+			a.draw()
+		case ev.redraw:
+			a.capPoll()
 			a.draw()
 		default:
 			a.handle(ev.key)

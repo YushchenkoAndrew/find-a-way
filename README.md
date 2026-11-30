@@ -12,6 +12,8 @@ you otherwise do with the `fw` and `wgc` shell functions and a few `ss`/`btop` r
 - **Network** — per-interface traffic with dotted (braille) graphs, like btop.
 - **Listeners** — what is listening on which port, which process owns it, and
   whether the firewall lets it through.
+- **Packets** (`p`) — a small Wireshark: live capture with decoded details, a hex
+  dump, display filters and `.pcap` export.
 
 Go standard library only; colours are Catppuccin Mocha (needs a truecolor terminal).
 
@@ -56,8 +58,9 @@ The binary is `faw`; `find-a-way` and `fw` are installed as aliases. It runs
 | `enter` | Firewall: open the preset (again: close it) · VPN: connect (again: disconnect) · Listeners: open the port (again: close it) |
 | `c` `x` | Firewall: custom port · reset everything |
 | `d` `n` `t` | VPN: disconnect · other country (`tab` completes) · check DNS now |
-| `e` | Listeners: only network-reachable sockets |
+| `e` `v` `L` | Listeners: only network-reachable sockets · start / stop a live capture of the highlighted port · browse its packets |
 | `/` | filter (`esc` clears, `!term` excludes) |
+| `p` | packet capture (below) |
 | `?` `q` | help · quit |
 
 **Mouse:** click focuses a panel and highlights the row, double-click does what
@@ -141,6 +144,64 @@ tried, and `t` re-checks later (and switches back once the primary recovers).
   records successful connects in `~/.local/state/faw/vpn-history.json`.
 * Connecting while connected disconnects first, so it doubles as "switch".
 * If `wgnord c` fails, DNS is left alone.
+
+## Packet capture
+
+`p` opens a full-screen packet view: a packet list on top, the decoded layers
+and a hex dump of the selected packet below. It reads an `AF_PACKET` raw
+socket, which needs root, so faw starts itself as a helper through sudo
+(`sudo faw -capture-helper any`; the password popup appears if needed) and the
+helper stops when you leave the view or faw exits. Nothing extra to install.
+
+In the **Listeners** panel, `v` starts a capture of the highlighted port. A live
+preview (counters and the newest packets) sits under the socket's details, and the
+capture **keeps its history** (up to 10 000 packets) while you move around: it
+keeps running when you switch panels or listeners, `● cap` shows in the status
+panel, and `v` again stops it. `L` moves into the traffic pane, where you get the
+same packet list, decoded details and hex dump as the full view, plus pause and
+filters; `H`, `q`, `esc` (twice, the first clears the filter) or `1`–`5` take you
+back to the panels. `p` opens the full view with the same port filter. The
+details pane needs a terminal ≥ 100 columns.
+
+The **Data** view (`d`) shows what the packet carries above TCP/UDP, as text: newlines
+kept, control bytes as `·`, UTF-8 as is. An HTTP message with a JSON body (an Ollama or
+REST call, say) is indented. It says so when the payload is encrypted (TLS, QUIC,
+WireGuard), mostly binary, or cut by the snap length. The same bytes are in the hex
+dump, where the headers are dimmed and the title shows where the data starts; the
+details tree has a `Data` layer with the length and a text preview for anything faw
+doesn't dissect further.
+
+Decoded: Ethernet/VLAN, ARP, IPv4/IPv6, TCP, UDP, ICMP/ICMPv6, DNS/mDNS (names
+and answers), TLS (Client Hello with the SNI), HTTP request lines, SSH banners,
+DHCP, NTP, QUIC, WireGuard. Only the first 1024 bytes of each packet are kept,
+and the newest 10 000 packets.
+
+| key | |
+|---|---|
+| `↑` `↓` `j` `k` `g` `G` | select a packet (the view follows new packets while the last one is selected) |
+| `space` | pause / resume |
+| `/` | display filter, applied as you type (`esc` clears) |
+| `i` | next interface: `any`, then each one |
+| `f` `c` | follow the newest packet · clear |
+| `w` | save the shown packets to `~/faw-<iface>-<time>.pcap` (open it in Wireshark) |
+| `d` | **Data**: the payload of the selected packet as text, next to the details (instead of the bytes); `d` again goes back |
+| `x` | the bytes (hex dump) instead of the details on narrow terminals and in the listener pane |
+| `e` `J` `K` | expand all layers · scroll the lower panes |
+| `esc` `q` | clear the filter · back to the panels (in the listener pane: `H` also leaves, `v` stops the capture, `p` opens the full view) |
+
+Filters are a small cut of Wireshark's language:
+
+```
+tcp   udp   dns   tls   http   arp   icmp   quic   wireguard    protocol present
+host 10.0.0.5      ip.addr == 192.168.0.0/24      src 10.0.0.5      dst fe80::1
+port 443           tcp.port == 22      src port 53      dst port 80
+len > 1000         google          (any text in the Info column, e.g. a hostname)
+and  or  not  !  ( )     — "and" is implicit:  tcp port 443 and not host 1.1.1.1
+```
+
+Captures only what this machine sends and receives (no promiscuous mode), and
+on `any` a VPN'd packet shows up twice: in the clear on `wgnord` and encrypted
+on the real interface.
 
 ## Notes
 

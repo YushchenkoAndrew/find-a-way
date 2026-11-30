@@ -169,6 +169,7 @@ type event struct {
 	resize bool
 	quit   bool
 	tick   bool
+	redraw bool // repaint the packet view
 }
 
 // splitIncomplete cuts a trailing, not yet finished CSI sequence (ESC [ and

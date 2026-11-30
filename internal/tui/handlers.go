@@ -20,6 +20,10 @@ func (a *App) handle(k keyEvent) {
 	switch {
 	case a.pop != nil:
 		a.popupKey(k)
+	case a.cap != nil:
+		a.capKey(a.cap, k)
+	case a.peekFocused():
+		a.capKey(a.peek, k)
 	case a.filtering:
 		a.filterKey(k)
 	default:
@@ -30,6 +34,9 @@ func (a *App) handle(k keyEvent) {
 func (a *App) setFocus(p panelID) {
 	a.focus = (p%nPanels + nPanels) % nPanels
 	a.filtering = false
+	if a.peek != nil && a.focus != pListen {
+		a.peek.focused = false // it keeps capturing; the keys are ours again
+	}
 }
 
 func (a *App) mainKey(k keyEvent) {
@@ -78,6 +85,8 @@ func (a *App) runeKey(r rune) {
 		a.move(-1)
 	case 'r':
 		a.refreshAll()
+	case 'p':
+		a.openCapture()
 	case '/':
 		if a.focus.isList() {
 			a.filtering = true
@@ -115,6 +124,10 @@ func (a *App) panelKey(r rune) {
 		switch r {
 		case 'e':
 			a.exposedOnly = !a.exposedOnly
+		case 'v':
+			a.togglePeek()
+		case 'L':
+			a.enterTraffic()
 		}
 	}
 }
@@ -305,6 +318,19 @@ func (a *App) mouse(k keyEvent) {
 	}
 	if a.w < minW || a.h < minH {
 		return
+	}
+	if a.cap != nil {
+		a.capMouse(a.cap, k)
+		return
+	}
+	if a.peekFocused() {
+		if a.peek.area.contains(k.mx, k.my) {
+			a.capMouse(a.peek, k)
+			return
+		}
+		if k.btn == btnLeft {
+			a.peek.focused = false // clicked elsewhere
+		}
 	}
 	if a.filtering && k.btn == btnLeft {
 		a.filtering = false // keep the typed filter, like enter

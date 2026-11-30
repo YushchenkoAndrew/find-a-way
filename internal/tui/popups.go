@@ -90,6 +90,10 @@ func (a *App) submitPassword(pw string) string {
 	}
 	a.authed = true
 	a.closePopup()
+	if f := a.afterAuth; f != nil {
+		a.afterAuth = nil
+		f()
+	}
 	a.runJobs()
 	return ""
 }
@@ -175,6 +179,7 @@ func (a *App) openHelp() {
 			key("↑/↓ j/k", "move"),
 			key("/", "filter the list (esc clears, !term excludes)"),
 			key("r", "refresh everything"),
+			key("p", "packet capture (like Wireshark)"),
 			key("?  q", "this help · quit"),
 			ln(),
 			head("Mouse"),
@@ -199,6 +204,20 @@ func (a *App) openHelp() {
 			head("Listeners"),
 			key("enter", "open the highlighted port (again: close it)"),
 			key("e", "toggle: only sockets reachable from the network"),
+			key("v", "live packet preview of the highlighted port (while on this panel)"),
+			key("p", "open the packet view filtered to that port"),
+			ln(),
+			head("Packets (p)"),
+			key("↑/↓ j/k", "select a packet (g/G first/last, pgup/pgdn)"),
+			key("space", "pause / resume capturing"),
+			key("/", "display filter: tcp port 443, host 1.2.3.4, dns or arp,"),
+			key("", "not udp, len > 500, or any text in the info column"),
+			key("i", "next interface (any, then each one)"),
+			key("f", "follow the newest packet"),
+			key("c  w", "clear · save the shown packets as .pcap in ~"),
+			key("J/K", "scroll the details, bytes and data"),
+			key("e  x  d", "expand all layers · show the bytes · show the data (payload as text)"),
+			key("esc q", "clear the filter · back to the panels"),
 		},
 	}
 }
@@ -232,7 +251,7 @@ func (a *App) popupKey(k keyEvent) {
 		switch k.key {
 		case keyEsc:
 			if p.kind == popPassword {
-				a.queue = nil
+				a.queue, a.afterAuth = nil, nil
 				a.log(lvlInfo, "cancelled — sudo password not entered")
 			}
 			a.closePopup()

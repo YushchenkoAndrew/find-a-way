@@ -88,6 +88,11 @@ func (a *App) render() *canvas {
 		cv.text(max((a.w-len([]rune(msg)))/2, 0), a.h/2, msg, yellow, a.w)
 		return cv
 	}
+	if a.cap != nil {
+		a.drawCapture(cv)
+		a.drawPopup(cv)
+		return cv
+	}
 	lay := a.computeLayout()
 	for p := panelID(0); p < nPanels; p++ {
 		if p == pStatus {
@@ -156,6 +161,9 @@ func (a *App) drawStatus(cv *canvas, r rect) {
 			}
 		}
 		l = ln(sudo, styled(" · ", dim), rules, styled(" · ", dim), v)
+		if a.peek != nil {
+			l = append(l, styled(" · ", dim), styled("● cap", cyan))
+		}
 	}
 	cv.drawLine(in.x+1, in.y, in.w-2, l, "")
 }
@@ -216,6 +224,10 @@ func (a *App) drawList(cv *canvas, p panelID, r rect) {
 }
 
 func (a *App) drawMain(cv *canvas, r rect) {
+	if a.peekFocused() {
+		a.drawTraffic(cv, r)
+		return
+	}
 	in := r.inner()
 	title, lines := a.detail(in.w-2, in.h)
 	cv.border(r, inactive, ln(styled(title, bold)), nil)
@@ -262,7 +274,7 @@ func (a *App) hints() []hint {
 	case pVPN:
 		h = []hint{{"Connect/disconnect", "enter"}, {"Other country", "n"}, {"Disconnect", "d"}, {"Check DNS", "t"}}
 	case pListen:
-		h = []hint{{"Open/close port", "enter"}, {"Exposed only", "e"}}
+		h = []hint{{"Open/close port", "enter"}, {"Live traffic", "v"}, {"Browse traffic", "L"}, {"Exposed only", "e"}}
 	case pStatus, pNet:
 		h = []hint{{"Refresh", "r"}}
 	}
@@ -279,11 +291,21 @@ func (a *App) drawBar(cv *canvas, r rect) {
 			styled("   <enter> keep · <esc> clear · space-separated terms, !term excludes", dim)), "")
 		return
 	}
-	tail := []hint{{"Panel", "h/l"}, {"Help", "?"}, {"Quit", "q"}}
+	if a.peekFocused() {
+		a.drawCapBar(cv, a.peek, r)
+		return
+	}
+	tail := []hint{{"Panel", "h/l"}, {"Packets", "p"}, {"Help", "?"}, {"Quit", "q"}}
 	main := a.hints()
 	if a.pop != nil {
 		main, tail = a.popupHints(), nil
 	}
+	a.drawHints(cv, r, main, tail)
+}
+
+// drawHints writes "desc: key │ …" into the one-line bar, dropping entries
+// from the end of main until everything fits.
+func (a *App) drawHints(cv *canvas, r rect, main, tail []hint) {
 	build := func(hs []hint) line {
 		var l line
 		for i, h := range hs {
