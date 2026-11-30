@@ -324,6 +324,8 @@ func (a *App) capRune(c *capView, r rune) {
 		c.setPane(paneBytes)
 	case 'd':
 		c.setPane(paneData)
+	case 'o':
+		a.capEdit(c)
 	case 'e':
 		c.openAll = !c.openAll
 		c.dscroll = 0
@@ -713,7 +715,7 @@ func (a *App) drawCapData(cv *canvas, c *capView, r rect) {
 	title := ln(styled("Data", inactive))
 	var sub line
 	if p != nil && len(p.Payload()) > 0 {
-		sub = ln(styled(fmt.Sprintf("%d bytes · d: back", len(p.Payload())), dim))
+		sub = ln(styled(fmt.Sprintf("%d bytes · o: editor · d: back", len(p.Payload())), dim))
 	} else {
 		sub = ln(styled("d: back", dim))
 	}
@@ -759,10 +761,10 @@ func (a *App) drawCapBar(cv *canvas, c *capView, r rect) {
 	case c.note != "" && a.now().Before(c.noteUntil):
 		cv.drawLine(r.x+1, r.y, r.w-1, ln(styled(c.note, yellow)), "")
 	default:
-		main := []hint{{"Pause", "space"}, {"Filter", "/"}, {"Interface", "i"}, {"Clear", "c"}, {"Save pcap", "w"}, {"Follow", "f"}, {"Data", "d"}}
+		main := []hint{{"Pause", "space"}, {"Filter", "/"}, {"Interface", "i"}, {"Clear", "c"}, {"Save pcap", "w"}, {"Follow", "f"}, {"Data", "d"}, {"Editor", "o"}}
 		tail := []hint{{"Help", "?"}, {"Back", "q"}}
 		if c.embedded {
-			main = []hint{{"Pause", "space"}, {"Filter", "/"}, {"Clear", "c"}, {"Save pcap", "w"}, {"Follow", "f"}, {"Layers", "e"}, {"Data", "d"}, {"Full view", "p"}}
+			main = []hint{{"Pause", "space"}, {"Filter", "/"}, {"Clear", "c"}, {"Save pcap", "w"}, {"Follow", "f"}, {"Layers", "e"}, {"Data", "d"}, {"Editor", "o"}, {"Full view", "p"}}
 			tail = []hint{{"Help", "?"}, {"Back", "H"}}
 		}
 		if c.filter != nil {

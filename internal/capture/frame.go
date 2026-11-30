@@ -14,8 +14,10 @@ import (
 // Magic starts the helper's output; it tells a real stream from an error.
 const Magic = "FAWCAP1\n"
 
-// DefaultSnap is how many bytes of each packet are kept.
-const DefaultSnap = 1024
+// DefaultSnap is how many bytes of each packet are kept: all of them (a
+// loopback packet can be 64 KiB), so the data of a packet is never cut. The
+// session's memory budget, not the snap length, bounds the history.
+const DefaultSnap = maxSnap
 
 const maxSnap = 65535
 
@@ -27,7 +29,7 @@ type Frame struct {
 	Proto  uint16 // ethertype, host byte order
 	Pkt    uint8  // PACKET_HOST 0, BROADCAST 1, MULTICAST 2, OTHERHOST 3, OUTGOING 4
 	Len    int    // length on the wire
-	Data   []byte // at most DefaultSnap bytes
+	Data   []byte // at most DefaultSnap bytes (shorter than Len only when the helper was started with a smaller snap length)
 }
 
 // WriteFrame encodes f for the helper → parent pipe.

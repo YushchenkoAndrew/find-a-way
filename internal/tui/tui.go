@@ -46,7 +46,8 @@ func Run(d Deps) error {
 	a.w, a.h = termSize(fd)
 
 	events := make(chan event, 32)
-	go readKeys(os.Stdin, events)
+	gate := newInputGate(os.Stdin)
+	go readKeys(gate, events)
 
 	sig := make(chan os.Signal, 4)
 	signal.Notify(sig, syscall.SIGWINCH, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT)
@@ -86,6 +87,34 @@ func Run(d Deps) error {
 		}
 	}()
 	defer func() { a.closeCapture(); a.stopPeek() }()
+
+	// An editor (or any program that wants the terminal) runs with the UI
+	// put away: normal screen, cooked mode, and nobody else reading keys.
+	a.suspend = func(run func()) {
+		gate.pause()
+		if !d.NoMouse {
+			fmt.Fprint(out, "\x1b[?1006l\x1b[?1000l")
+		}
+		fmt.Fprint(out, "\x1b[?25h\x1b[?1049l")
+		_ = out.Flush()
+		restore()
+		run()
+		if r, err := makeRaw(fd); err == nil {
+			restore = r
+		} else {
+			a.quit = true // the terminal is unusable; the deferred cleanup still runs
+		}
+		fmt.Fprint(out, "\x1b[?1049h\x1b[?25l")
+		if !d.NoMouse {
+			fmt.Fprint(out, "\x1b[?1000h\x1b[?1006h")
+		}
+		_, _ = io.WriteString(out, "\x1b[2J")
+		_ = out.Flush()
+		a.w, a.h = termSize(fd)
+		a.last = ""
+		gate.resume()
+		a.pump() // resizes and signals that arrived meanwhile
+	}
 
 	// While a slow step runs (DNS probes, password check) the main loop is
 	// inside App.wait; this keeps traffic sampling and resizes going and

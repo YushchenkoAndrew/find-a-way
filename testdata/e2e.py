@@ -44,8 +44,21 @@ def fake_dns(ip):
     return sk
 dns_fallback_srv = fake_dns("127.0.0.77")
 
+# a stand-in for vim: records the file, announces itself and reads a line from the terminal
+EDITOR = "/tmp/e2e-editor.sh"
+for f in ("file", "typed"):
+    try: os.remove(f"/tmp/e2e-editor.{f}")
+    except FileNotFoundError: pass
+open(EDITOR, "w").write("""#!/bin/sh
+for f; do :; done
+cp "$f" /tmp/e2e-editor.file
+echo "EDITOR-RUNNING $(basename "$f")"
+read -r line < /dev/tty
+echo "$line" > /tmp/e2e-editor.typed
+""")
+os.chmod(EDITOR, 0o755)
 env = {
-    "FAW_SYS_NET_DIR": "/tmp/e2e-net", "FAKE_WG_LOG": "/tmp/e2e-wg.log", "FAKE_RESOLV": "/tmp/e2e-resolv",
+    "EDITOR": EDITOR, "FAW_SYS_NET_DIR": "/tmp/e2e-net", "FAKE_WG_LOG": "/tmp/e2e-wg.log", "FAKE_RESOLV": "/tmp/e2e-resolv",
     "XDG_STATE_HOME": "/tmp/e2estate", "PATH": "/tmp/e2ebin:/usr/bin:/bin",
     "TERM": "xterm-256color", "HOME": "/tmp", "XDG_CONFIG_HOME": "/tmp/nocfg",
     "FAKE_FW_STATE": STATE, "FAKE_SUDO_TICKET": TICKET,
@@ -238,6 +251,18 @@ send("L", 0.8); show("traffic pane")
 check("Packets" in screen() and "Details" in screen() and "Domain Name System" in screen(), "L opens the traffic pane with packet details")
 send("d", 0.5); show("traffic pane data")
 check("Data" in screen() and "capture" in screen() and "d: back" in screen(), "d shows the payload of the packet as text")
+# o: the whole data in $EDITOR; faw steps aside and the editor gets the keyboard
+mark = len(raw)
+send("o", 1.0)
+check(b"EDITOR-RUNNING faw-packet-" in raw[mark:], "o starts $EDITOR on a temporary file")
+check(b"\x1b[?1049l" in raw[mark:] and b"\x1b[?1049h" not in raw[mark:], "faw left the alternate screen for the editor")
+send("typed in the editor\r", 1.0)
+check(open("/tmp/e2e-editor.typed").read().strip() == "typed in the editor", "the editor, not faw, received the keystrokes")
+check(b"capture" in open("/tmp/e2e-editor.file", "rb").read(), "the editor was given the packet's data")
+check(b"\x1b[?1049h" in raw[mark:], "faw came back to the alternate screen afterwards")
+show("after the editor")
+check("Data" in screen() and "Traffic: udp port 53" in screen(), "the traffic pane is back, still on the data")
+check(subprocess.run(["pgrep", "-f", "e2e-editor"], capture_output=True).returncode != 0, "the editor process is gone")
 send("d", 0.4)
 send(" ", 0.4)
 check("paused" in screen(), "space pauses the traffic pane")

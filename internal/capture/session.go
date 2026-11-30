@@ -39,9 +39,19 @@ type Session struct {
 	err     error
 	src     Source
 	gen     int
+	bytes   int // captured bytes in pkts
+	budget  int
 }
 
-func NewSession(max int) *Session { return &Session{max: max} }
+// DefaultBudget caps the captured bytes a session keeps in memory, whatever
+// the packet count: whole 64 KiB loopback packets would otherwise add up.
+const DefaultBudget = 128 << 20
+
+// NewSession keeps at most max packets and DefaultBudget bytes.
+func NewSession(max int) *Session { return &Session{max: max, budget: DefaultBudget} }
+
+// SetBudget changes the byte cap (for tests).
+func (s *Session) SetBudget(n int) { s.mu.Lock(); s.budget = n; s.mu.Unlock() }
 
 // Start (re)starts capturing on iface. Old packets are discarded.
 func (s *Session) Start(open Opener, iface string) error {
@@ -49,7 +59,7 @@ func (s *Session) Start(open Opener, iface string) error {
 	src, err := open(iface)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pkts, s.next, s.total, s.t0 = nil, 0, 0, time.Time{}
+	s.pkts, s.next, s.total, s.t0, s.bytes = nil, 0, 0, time.Time{}, 0
 	if err != nil {
 		s.err = err
 		return err
@@ -86,11 +96,31 @@ func (s *Session) loop(src Source, gen int) {
 			s.total++
 			p.No = s.next
 			s.pkts = append(s.pkts, p)
-			if len(s.pkts) > s.max+s.max/4 { // trim in chunks, not on every packet
-				s.pkts = append([]*Packet(nil), s.pkts[len(s.pkts)-s.max:]...)
-			}
+			s.bytes += len(p.Data)
+			s.trim()
 		}
 		s.mu.Unlock()
+	}
+}
+
+// trim drops the oldest packets once there are too many or they take too
+// much memory. It works in chunks, not on every packet. The caller holds mu.
+func (s *Session) trim() {
+	drop := 0
+	if len(s.pkts) > s.max+s.max/4 {
+		drop = len(s.pkts) - s.max
+		for _, p := range s.pkts[:drop] {
+			s.bytes -= len(p.Data)
+		}
+	}
+	if s.bytes > s.budget {
+		for drop < len(s.pkts)-1 && s.bytes > s.budget*3/4 {
+			s.bytes -= len(s.pkts[drop].Data)
+			drop++
+		}
+	}
+	if drop > 0 {
+		s.pkts = append([]*Packet(nil), s.pkts[drop:]...)
 	}
 }
 
@@ -116,7 +146,7 @@ func (s *Session) Err() error { s.mu.Lock(); defer s.mu.Unlock(); return s.err }
 // Clear drops the packets and restarts numbering.
 func (s *Session) Clear() {
 	s.mu.Lock()
-	s.pkts, s.next, s.t0 = nil, 0, time.Time{}
+	s.pkts, s.next, s.t0, s.bytes = nil, 0, time.Time{}, 0
 	s.mu.Unlock()
 }
 

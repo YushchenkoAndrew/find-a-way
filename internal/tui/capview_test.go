@@ -3,6 +3,7 @@ package tui
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -928,7 +929,7 @@ func TestCaptureDataPane(t *testing.T) {
 	}
 	press(a, "d")
 	s = a.plainScreen()
-	for _, want := range []string{"Data", "bytes · d: back", "POST /api/generate HTTP/1.1", "\"model\": \"llama3\"", "\"prompt\": \"why is the sky blue?\"", "Details", "Hypertext Transfer Protocol"} {
+	for _, want := range []string{"Data", "bytes · o: editor · d: back", "POST /api/generate HTTP/1.1", "\"model\": \"llama3\"", "\"prompt\": \"why is the sky blue?\"", "Details", "Hypertext Transfer Protocol"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("data view lacks %q:\n%s", want, s)
 		}
@@ -992,5 +993,154 @@ func TestTrafficPaneDataView(t *testing.T) {
 	press(a, "d")
 	if s := a.plainScreen(); !strings.Contains(s, "Hypertext Transfer Protocol") {
 		t.Errorf("d again shows the details:\n%s", s)
+	}
+}
+
+// ---- open in the editor
+
+// fakeEditor installs an $EDITOR that records what it was given: the file
+// name, its content and whether it was still there.
+func fakeEditor(t *testing.T, exit int) (outDir string) {
+	t.Helper()
+	dir := t.TempDir()
+	script := filepath.Join(dir, "ed.sh")
+	body := fmt.Sprintf(`#!/bin/sh
+n=$#
+for f; do :; done  # the file is the last argument
+printf '%%s' "$f" > %[1]s/path
+cp "$f" %[1]s/content
+echo "$n" > %[1]s/argc
+exit %[2]d
+`, dir, exit)
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("VISUAL", "")
+	t.Setenv("EDITOR", script+" --flag")
+	return dir
+}
+
+func TestOpenDataInEditor(t *testing.T) {
+	dir := fakeEditor(t, 0)
+	cw := &capWorld{}
+	a, _ := capApp(t, cw)
+	var suspended int
+	a.suspend = func(run func()) { suspended++; run() }
+	press(a, "p")
+	feed(cw, httpFrame(ollamaReq))
+	waitCount(t, a, 1)
+	press(a, "o")
+	if suspended != 1 {
+		t.Fatalf("the UI should be put away around the editor (%d)", suspended)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "content"))
+	if err != nil {
+		t.Fatal("the editor never ran:", err)
+	}
+	want := "POST /api/generate HTTP/1.1\nHost: localhost:11434\nContent-Type: application/json\n\n{\n  \"model\": \"llama3\",\n  \"prompt\": \"why is the sky blue?\",\n  \"stream\": false\n}\n"
+	if string(got) != want {
+		t.Errorf("file content:\n%q\nwant\n%q", got, want)
+	}
+	path, _ := os.ReadFile(filepath.Join(dir, "path"))
+	if !strings.HasSuffix(string(path), "faw-packet-1.http") {
+		t.Errorf("file name %q", path)
+	}
+	if _, err := os.Stat(string(path)); !os.IsNotExist(err) {
+		t.Errorf("the temporary file should be gone: %v", err)
+	}
+	// "$EDITOR --flag" is split by the shell: the editor got the flag and the file
+	if argc, _ := os.ReadFile(filepath.Join(dir, "argc")); strings.TrimSpace(string(argc)) != "2" {
+		t.Errorf("editor arguments: %s", argc)
+	}
+	if a.cap == nil || a.pop != nil {
+		t.Error("the packet view should still be open")
+	}
+}
+
+func TestOpenDataKinds(t *testing.T) {
+	bin := make([]byte, 64)
+	for i := range bin {
+		bin[i] = byte(i * 7)
+	}
+	for _, tc := range []struct {
+		name, payload, ext, content string
+	}{
+		{"bare json", `{"a":1,"b":[true]}`, "json", "{\n  \"a\": 1,\n  \"b\": [\n    true\n  ]\n}\n"},
+		{"text", "hello\r\nworld", "txt", "hello\nworld\n"},
+		{"binary", string(bin), "bin", string(bin)},
+	} {
+		d := capture.Decode(httpFrame(tc.payload))
+		data, ext := dataFile(d)
+		if ext != tc.ext || string(data) != tc.content {
+			t.Errorf("%s: ext %q data %q", tc.name, ext, data)
+		}
+	}
+}
+
+func TestOpenDataNeedsDataAndAnEditor(t *testing.T) {
+	dir := fakeEditor(t, 0)
+	cw := &capWorld{}
+	a, _ := capApp(t, cw)
+	press(a, "p")
+	feed(cw, frames()[1], httpFrame(ollamaReq)) // a SYN, then data
+	waitCount(t, a, 2)
+
+	press(a, "up", "o") // the SYN
+	if _, err := os.Stat(filepath.Join(dir, "content")); err == nil {
+		t.Error("a packet without data must not start the editor")
+	}
+	if s := a.plainScreen(); !strings.Contains(s, "packet 1 has no data to open") {
+		t.Errorf("note missing:\n%s", s)
+	}
+
+	// no $EDITOR and nothing installed
+	t.Setenv("EDITOR", "")
+	t.Setenv("PATH", t.TempDir())
+	press(a, "down", "o")
+	if s := a.plainScreen(); !strings.Contains(s, "no editor found: set $EDITOR") {
+		t.Errorf("no-editor note missing:\n%s", s)
+	}
+}
+
+func TestOpenDataEditorFails(t *testing.T) {
+	fakeEditor(t, 3)
+	cw := &capWorld{}
+	a, _ := capApp(t, cw)
+	press(a, "p")
+	feed(cw, httpFrame(ollamaReq))
+	waitCount(t, a, 1)
+	press(a, "o")
+	if s := a.plainScreen(); !strings.Contains(s, "failed: exit status 3") {
+		t.Errorf("failure note missing:\n%s", s)
+	}
+}
+
+func TestOpenDataFromTrafficPane(t *testing.T) {
+	dir := fakeEditor(t, 0)
+	cw := &capWorld{}
+	a, _ := capApp(t, cw)
+	selectListener(t, a, 11434)
+	press(a, "v")
+	feed(cw, httpFrame(ollamaReq))
+	waitPeek(t, a, 1)
+	press(a, "L", "o")
+	got, err := os.ReadFile(filepath.Join(dir, "content"))
+	if err != nil || !strings.Contains(string(got), `"model": "llama3"`) {
+		t.Errorf("editor from the listener pane: %v %q", err, got)
+	}
+}
+
+func TestOpenDataTruncatedPacketSaysSo(t *testing.T) {
+	fakeEditor(t, 0)
+	cw := &capWorld{}
+	a, _ := capApp(t, cw)
+	press(a, "p")
+	f := httpFrame(ollamaReq)
+	f.Data, f.Len = f.Data[:len(f.Data)-20], len(f.Data)
+	feed(cw, f)
+	waitCount(t, a, 1)
+	press(a, "o")
+	if s := a.plainScreen(); !strings.Contains(s, "only") || !strings.Contains(s, "bytes were captured") {
+		t.Errorf("truncation note missing:\n%s", s)
 	}
 }

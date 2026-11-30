@@ -642,3 +642,46 @@ func TestPayloadTruncatedFrame(t *testing.T) {
 		t.Errorf("payload %q", p.Payload())
 	}
 }
+
+func TestFullSizePacketsRoundTrip(t *testing.T) {
+	// a loopback packet is up to 64 KiB: the helper keeps all of it
+	body := bytes.Repeat([]byte("0123456789abcdef"), 4000) // 64000 bytes
+	f := frame(772, eth(0x0800, ip4(6, "127.0.0.1", "127.0.0.1", tcp(40000, 11434, 0x18, 1, 1, body))))
+	f.Iface = "lo"
+	var buf bytes.Buffer
+	if err := WriteFrame(&buf, f); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadFrame(bufio.NewReader(&buf))
+	if err != nil || len(got.Data) != len(f.Data) {
+		t.Fatalf("frame lost data: %d of %d, %v", len(got.Data), len(f.Data), err)
+	}
+	if DefaultSnap < 65535 {
+		t.Errorf("DefaultSnap %d would cut loopback packets", DefaultSnap)
+	}
+}
+
+func TestSessionByteBudget(t *testing.T) {
+	src := newFake()
+	s := NewSession(1000)
+	s.SetBudget(100 * 1024)
+	if err := s.Start(func(string) (Source, error) { return src, nil }, "lo"); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	big := ethFrame(eth(0x0800, ip4(17, "10.0.0.2", "1.1.1.1", udp(1, 2, make([]byte, 10000)))))
+	for i := 0; i < 40; i++ { // 400 kB against a 100 kB budget
+		src.ch <- big
+	}
+	waitFor(t, "40 packets seen", func() bool { _, seen := s.Counts(); return seen == 40 })
+	kept, _ := s.Counts()
+	if kept < 1 || kept*len(big.Data) > 100*1024 {
+		t.Errorf("kept %d packets of %d bytes against a 100 KiB budget", kept, len(big.Data))
+	}
+	if ps := s.Packets(nil); ps[len(ps)-1].No != 40 {
+		t.Errorf("the newest packet must survive, got %d", ps[len(ps)-1].No)
+	}
+	s.Clear()
+	src.ch <- big
+	waitFor(t, "packet after clear", func() bool { k, _ := s.Counts(); return k == 1 })
+}

@@ -166,15 +166,17 @@ details pane needs a terminal ≥ 100 columns.
 The **Data** view (`d`) shows what the packet carries above TCP/UDP, as text: newlines
 kept, control bytes as `·`, UTF-8 as is. An HTTP message with a JSON body (an Ollama or
 REST call, say) is indented. It says so when the payload is encrypted (TLS, QUIC,
-WireGuard), mostly binary, or cut by the snap length. The same bytes are in the hex
+WireGuard) or mostly binary. The same bytes are in the hex
 dump, where the headers are dimmed and the title shows where the data starts; the
-details tree has a `Data` layer with the length and a text preview for anything faw
+`o` hands the whole payload of the packet to your editor: a text file named `faw-packet-N.json`,
+`.http` or `.txt` (JSON indented, LF line endings), or the raw bytes as `.bin` for binary data. It
+is a temporary copy, removed when the editor exits. The details tree has a `Data` layer with the length and a text preview for anything faw
 doesn't dissect further.
 
 Decoded: Ethernet/VLAN, ARP, IPv4/IPv6, TCP, UDP, ICMP/ICMPv6, DNS/mDNS (names
 and answers), TLS (Client Hello with the SNI), HTTP request lines, SSH banners,
-DHCP, NTP, QUIC, WireGuard. Only the first 1024 bytes of each packet are kept,
-and the newest 10 000 packets.
+DHCP, NTP, QUIC, WireGuard. Packets are kept whole (nothing is cut at 1 KiB), up to the
+newest 10 000 packets and 128 MiB.
 
 | key | |
 |---|---|
@@ -185,6 +187,7 @@ and the newest 10 000 packets.
 | `f` `c` | follow the newest packet · clear |
 | `w` | save the shown packets to `~/faw-<iface>-<time>.pcap` (open it in Wireshark) |
 | `d` | **Data**: the payload of the selected packet as text, next to the details (instead of the bytes); `d` again goes back |
+| `o` | open the whole data of the packet in your editor (`$VISUAL`, `$EDITOR`, else vim/nvim/vi/nano); faw steps aside and comes back when you quit it |
 | `x` | the bytes (hex dump) instead of the details on narrow terminals and in the listener pane |
 | `e` `J` `K` | expand all layers · scroll the lower panes |
 | `esc` `q` | clear the filter · back to the panels (in the listener pane: `H` also leaves, `v` stops the capture, `p` opens the full view) |

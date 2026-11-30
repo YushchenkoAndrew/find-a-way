@@ -157,6 +157,9 @@ type App struct {
 	busy  string
 	spinN int    // spinner frame, advanced while a slow step runs
 	pump  func() // set by Run: keeps ticks/resizes flowing during wait
+	// suspend runs a program that needs the whole terminal (an editor): Run
+	// puts the UI away around it. Nil (tests) runs it in place.
+	suspend func(run func())
 
 	capDeps   *CaptureDeps
 	cap       *capView    // the packet view, while it is open

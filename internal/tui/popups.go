@@ -217,6 +217,7 @@ func (a *App) openHelp() {
 			key("c  w", "clear · save the shown packets as .pcap in ~"),
 			key("J/K", "scroll the details, bytes and data"),
 			key("e  x  d", "expand all layers · show the bytes · show the data (payload as text)"),
+			key("o", "open the whole data of the packet in $VISUAL / $EDITOR (vim, nano, …)"),
 			key("esc q", "clear the filter · back to the panels"),
 		},
 	}
